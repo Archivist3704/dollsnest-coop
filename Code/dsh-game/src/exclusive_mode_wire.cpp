@@ -62,17 +62,17 @@ ExclusiveState exclusive_state_read(std::uintptr_t actor, std::uintptr_t daChara
 
     std::uint64_t owner = 0;
     if (!read(actor + kCharacterExclusiveOwnerOffset, &owner, sizeof(owner))) {
-        state.note = "ExclusiveOwner at could not be read";
+        state.note = "ExclusiveOwner could not be read";
         return state;
     }
     std::uint8_t types = 0;
     if (!read(actor + kCharacterExclusiveTypesOffset, &types, sizeof(types))) {
-        state.note = "ExclusiveTypes at could not be read";
+        state.note = "ExclusiveTypes could not be read";
         return state;
     }
 
     if (owner != 0 && owner > 0x00007FFFFFFFFFFFull) {
-        state.note = "ExclusiveOwner at does not look like a pointer (0x" +
+        state.note = "ExclusiveOwner does not look like a pointer (0x" +
                      std::to_string(static_cast<unsigned long long>(owner)) + " without the prefix is not an "
                      "address this process can hold)";
         return state;

@@ -112,31 +112,12 @@ PoseOutput PoseInterpolator::sample(std::uint64_t renderTimeMs, std::uint64_t no
     }
 
     if (renderTimeMs >= newest.samplerTimeMs) {
-        const float overshootMs = static_cast<float>(renderTimeMs - newest.samplerTimeMs);
 
         out.x = newest.x; out.y = newest.y; out.z = newest.z;
         out.yaw = newest.yaw; out.pitch = newest.pitch;
         out.fx = newest.fx; out.fy = newest.fy; out.fz = newest.fz;
         out.rx = newest.rx; out.ry = newest.ry; out.rz = newest.rz;
         out.flags = newest.flags;
-
-        if (overshootMs <= config_.maxExtrapolationMs && samples_.size() >= 2) {
-
-            const PoseSample& prev = samples_[samples_.size() - 2];
-            const float dtMs = static_cast<float>(newest.samplerTimeMs - prev.samplerTimeMs);
-            if (dtMs > 1.0f) {
-                const float k = overshootMs / dtMs;
-                out.x = newest.x + (newest.x - prev.x) * k;
-                out.y = newest.y + (newest.y - prev.y) * k;
-                out.z = newest.z + (newest.z - prev.z) * k;
-                out.yaw = newest.yaw + (newest.yaw - prev.yaw) * k;
-                out.pitch = newest.pitch + (newest.pitch - prev.pitch) * k;
-                out.mode = PoseOutput::Mode::extrapolated;
-                ++stats_.extrapolatedFrames;
-                return out;
-            }
-        }
-
         out.mode = PoseOutput::Mode::frozen;
         ++stats_.frozenFrames;
         return out;
@@ -177,6 +158,9 @@ PoseOutput PoseInterpolator::sample(std::uint64_t renderTimeMs, std::uint64_t no
 
 void PoseInterpolator::clear() {
     samples_.clear();
+}
+
+void PoseInterpolator::reset_window() {
     stats_ = Stats{};
 }
 

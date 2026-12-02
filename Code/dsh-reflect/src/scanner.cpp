@@ -81,20 +81,23 @@ const std::uint8_t* safe_map(std::uintptr_t address, std::size_t size) {
 
 }
 
-ModuleInfo main_module() {
-    ModuleInfo m;
-    const HMODULE base = GetModuleHandleA(nullptr);
-    m.base = reinterpret_cast<std::uintptr_t>(base);
-    char path[MAX_PATH] = {};
-    if (GetModuleFileNameA(nullptr, path, MAX_PATH) > 0) {
-        m.fullPath = path;
-        m.name = base_name(m.fullPath);
-    }
-    MODULEINFO info{};
-    if (GetModuleInformation(GetCurrentProcess(), base, &info, sizeof(info))) {
-        m.size = info.SizeOfImage;
-    }
-    return m;
+const ModuleInfo& main_module() {
+    static const ModuleInfo cached = []() {
+        ModuleInfo m;
+        const HMODULE base = GetModuleHandleA(nullptr);
+        m.base = reinterpret_cast<std::uintptr_t>(base);
+        char path[MAX_PATH] = {};
+        if (GetModuleFileNameA(nullptr, path, MAX_PATH) > 0) {
+            m.fullPath = path;
+            m.name = base_name(m.fullPath);
+        }
+        MODULEINFO info{};
+        if (GetModuleInformation(GetCurrentProcess(), base, &info, sizeof(info))) {
+            m.size = info.SizeOfImage;
+        }
+        return m;
+    }();
+    return cached;
 }
 
 bool looks_like_image_pointer(std::uintptr_t v) {

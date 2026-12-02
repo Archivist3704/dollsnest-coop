@@ -12,7 +12,6 @@
 #include "dsh/game/module_component.h"
 #include "dsh/game/movement_input.h"
 #include "dsh/game/movement_state.h"
-#include "dsh/game/observed_watch.h"
 #include "dsh/game/pawn.h"
 #include "dsh/game/puppet_dolls.h"
 #include "dsh/net/packet.h"
@@ -21,6 +20,7 @@
 #include "dsh/platform/log.h"
 #include "dsh/reflect/gamethread.h"
 #include "dsh/reflect/enemies.h"
+#include "dsh/reflect/offsets.h"
 #include "dsh/reflect/target_model.h"
 #include "dsh/reflect/gates.h"
 #include "dsh/reflect/reflection.h"
@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <chrono>
 #include <mutex>
 #include <algorithm>
@@ -45,6 +46,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dsh::game {
@@ -73,17 +75,6 @@ std::atomic<std::uint64_t> g_ammoHomingCleared{0};
 
 std::atomic<std::uint64_t> g_ammoDispatchPushed{0};
 std::atomic<std::uint64_t> g_ammoDispatchRan{0};
-
-constexpr int kAmmoProbeSlots = 4;
-struct AmmoCreatedSlot {
-    std::uintptr_t actor = 0;
-    std::uint64_t  ms = 0;
-    float          locationCm[3] = {0.0f, 0.0f, 0.0f};
-};
-AmmoCreatedSlot       g_ammoCreatedSlot[kAmmoProbeSlots];
-std::atomic<int>      g_ammoCreatedPublished{0};
-
-constexpr std::uint64_t kAmmoProbeDelayMs = 400;
 
 bool        g_sessionStopRequested = false;
 std::string g_sessionStopReason;
@@ -132,8 +123,9 @@ std::uint64_t steady_ms() {
 inline constexpr std::uint64_t kStateIntervalMs = 50;
 
 inline constexpr std::uint64_t kPoseApplyIntervalMs = 16;
-
-inline constexpr std::uint64_t kInterpDelayMs = 100;
+inline constexpr std::size_t   kPendingStateSamples = 64;
+inline constexpr std::uint32_t kBuildAttempts = 3;
+inline constexpr std::uint64_t kBuildRetryGapMs = 1000;
 
 inline constexpr std::uint32_t kPoseRepeatMaxStreak =
     static_cast<std::uint32_t>(1000 / kStateIntervalMs);
@@ -1119,216 +1111,16 @@ std::string queue_short_word(const QueueReading& reading) {
 }
 
 void queue_stuck_line(const std::string& label, const char* what, const std::string& name,
-                      std::uintptr_t component, const QueueReading& reading, std::uint64_t heldSeconds,
-                      const std::string& origin) {
+                      std::uintptr_t component, const QueueReading& reading, std::uint64_t heldSeconds) {
     DSH_INFO("puppetsession: MARK STUCK[%s] %s '%s' @0x%llX: the queue index at component%03X has held "
              "0x%X for %llu s and the component is %s -- so every MarkRenderTransformDirty since then, and "
              "every `fix` recreate request, has been dropped silently (UWorld::"
              "MarkActorComponentForNeededEndOfFrameUpdate, LevelTick.cpp:899-946); the renderer keeps the "
-             "last transform it was given; %s",
+             "last transform it was given",
              label.c_str(), what, name.c_str(), static_cast<unsigned long long>(component),
              static_cast<unsigned>(kComponentQueueIndexOffset), static_cast<unsigned>(reading.index),
-             static_cast<unsigned long long>(heldSeconds), queue_where_word(reading.where), origin.c_str());
+             static_cast<unsigned long long>(heldSeconds), queue_where_word(reading.where));
 }
-
-std::string write_ring_note(std::uintptr_t component, std::uint32_t index, std::uint64_t nowMs);
-
-constexpr std::uint64_t kMarkWatchPeriodMs = 250;
-constexpr std::size_t   kMarkWatchMax = 48;
-
-extern bool          g_frameGuardHigh;
-extern std::uint32_t g_markEnterCount;
-extern std::uint32_t g_markEnterWithGuard;
-
-std::mutex g_writeRingMutex;
-
-struct MarkWatchEntry {
-    std::uintptr_t component = 0;
-    std::string    what;
-    std::uint32_t  index = kQueueNotQueued;
-    std::uint64_t  sinceMs = 0;
-    bool           sampled = false;
-    bool           entered = false;
-
-    std::uint32_t  pendingIndex = kQueueNotQueued;
-    std::uint64_t  pendingMs = 0;
-
-    bool           pendingGuard = false;
-};
-
-constexpr std::uint64_t kMarkWatchConfirmMs = 200;
-
-std::vector<MarkWatchEntry> g_markWatch;
-std::uint64_t g_markWatchNextMs = 0;
-
-std::vector<std::uintptr_t> g_fixMidProbe;
-std::uint64_t g_fixMidMs = 0;
-
-void mark_watch_note(const char* what, std::uintptr_t component) {
-    if (component < 0x10000 || what == nullptr) return;
-    const std::lock_guard<std::mutex> lock(g_writeRingMutex);
-    for (const auto& entry : g_markWatch) {
-        if (entry.component == component) return;
-    }
-    if (g_markWatch.size() >= kMarkWatchMax) return;
-    MarkWatchEntry entry;
-    entry.component = component;
-    entry.what = what;
-    g_markWatch.push_back(std::move(entry));
-}
-
-void mark_watch_pump(std::uint64_t nowMs) {
-    if (nowMs < g_markWatchNextMs) return;
-    g_markWatchNextMs = nowMs + kMarkWatchPeriodMs;
-    for (auto& entry : g_markWatch) {
-        std::uint32_t index = kQueueNotQueued;
-        if (!dsh::reflect::read_process_bytes(entry.component + kComponentQueueIndexOffset, &index,
-                                              sizeof(index))) {
-            continue;
-        }
-        if (!entry.sampled) {
-            entry.sampled = true;
-            entry.index = index;
-            entry.sinceMs = nowMs;
-            continue;
-        }
-        if (index != entry.index) {
-            entry.index = index;
-            entry.sinceMs = nowMs;
-            entry.pendingIndex = kQueueNotQueued;
-        }
-        if (index == kQueueNotQueued) {
-            entry.entered = false;
-            entry.pendingIndex = kQueueNotQueued;
-            continue;
-        }
-        if (entry.entered) continue;
-
-        if (entry.pendingIndex != index) {
-            entry.pendingIndex = index;
-            entry.pendingMs = nowMs;
-            entry.pendingGuard = g_frameGuardHigh;
-            continue;
-        }
-        if (nowMs - entry.pendingMs < kMarkWatchConfirmMs) continue;
-        const QueueReading reading = queue_reading_of(entry.component, index);
-        if (reading.where != kQueueWhereLost) {
-            entry.pendingIndex = kQueueNotQueued;
-            continue;
-        }
-
-        if (reading.numTransform == 0 && reading.numGameThread == 0) {
-            entry.pendingIndex = kQueueNotQueued;
-            continue;
-        }
-        entry.entered = true;
-        ++g_markEnterCount;
-        if (entry.pendingGuard) ++g_markEnterWithGuard;
-        DSH_INFO("puppetsession: MARK ENTER %s @0x%llX: the queue index has held 0x%X for %llu ms and the "
-                 "component is in NEITHER queue (transform queue holds %d, game-thread queue holds %d) -- a "
-                 "mark made in the world's drain window is cleared long before this line, so this one is the "
-                 "fault: its transform updates stop at the moment the index first appeared. The frame-pass "
-                 "guard was %s at that first sight; entries made with it high: %u of %u; %s",
-                 entry.what.c_str(), static_cast<unsigned long long>(entry.component),
-                 static_cast<unsigned>(index), static_cast<unsigned long long>(nowMs - entry.pendingMs),
-                 reading.numTransform, reading.numGameThread, entry.pendingGuard ? "HIGH" : "low",
-                 static_cast<unsigned>(g_markEnterWithGuard), static_cast<unsigned>(g_markEnterCount),
-                 write_ring_note(entry.component, index, nowMs).c_str());
-    }
-}
-
-constexpr std::uint32_t kFrameGuardScanBytes = 0x400;
-constexpr std::uint64_t kFrameGuardScanMs = 20000;
-constexpr int           kFrameGuardCandidates = 3;
-
-std::uint8_t  g_frameGuardPrev[kFrameGuardScanBytes] = {};
-std::uint8_t  g_frameGuardPrev2[kFrameGuardScanBytes] = {};
-std::uint32_t g_frameGuardPulses[kFrameGuardScanBytes] = {};
-std::uint32_t g_frameGuardToggles[kFrameGuardScanBytes] = {};
-std::uint32_t g_frameGuardSamples = 0;
-std::uint64_t g_frameGuardStartMs = 0;
-int           g_frameGuardOffset = -1;
-std::uint8_t  g_frameGuardBaseline = 0;
-bool          g_frameGuardHigh = false;
-std::uint32_t g_markEnterCount = 0;
-std::uint32_t g_markEnterWithGuard = 0;
-
-void frame_guard_sample(std::uint64_t nowMs) {
-    const std::uintptr_t world = dsh::reflect::live_world_address();
-    if (world < 0x10000) return;
-    std::uint8_t bytes[kFrameGuardScanBytes] = {};
-    if (!dsh::reflect::read_process_bytes(world, bytes, sizeof(bytes))) return;
-    if (g_frameGuardStartMs == 0) {
-        g_frameGuardStartMs = nowMs;
-        std::memcpy(g_frameGuardPrev, bytes, sizeof(bytes));
-        std::memcpy(g_frameGuardPrev2, bytes, sizeof(bytes));
-        return;
-    }
-    for (std::uint32_t i = 0; i < kFrameGuardScanBytes; ++i) {
-        if (bytes[i] != g_frameGuardPrev[i]) ++g_frameGuardToggles[i];
-
-        if (bytes[i] == g_frameGuardPrev2[i] && g_frameGuardPrev[i] != g_frameGuardPrev2[i]) {
-            ++g_frameGuardPulses[i];
-        }
-    }
-    std::memcpy(g_frameGuardPrev2, g_frameGuardPrev, sizeof(bytes));
-    std::memcpy(g_frameGuardPrev, bytes, sizeof(bytes));
-    ++g_frameGuardSamples;
-    const double seconds = static_cast<double>(nowMs - g_frameGuardStartMs) / 1000.0;
-    if (g_frameGuardOffset < 0 && seconds >= static_cast<double>(kFrameGuardScanMs) / 1000.0 &&
-        g_frameGuardSamples > 100) {
-        int best[kFrameGuardCandidates] = {-1, -1, -1};
-        for (std::uint32_t i = 0; i < kFrameGuardScanBytes; ++i) {
-            const double rate = static_cast<double>(g_frameGuardToggles[i]) / seconds;
-            if (rate < 20.0) continue;
-            if (g_frameGuardPulses[i] * 4 < static_cast<std::uint32_t>(rate * seconds)) continue;
-            for (int slot = 0; slot < kFrameGuardCandidates; ++slot) {
-                if (best[slot] < 0) {
-                    best[slot] = static_cast<int>(i);
-                    break;
-                }
-            }
-        }
-        std::string list;
-        for (int slot = 0; slot < kFrameGuardCandidates; ++slot) {
-            if (best[slot] < 0) continue;
-            const double rate = static_cast<double>(g_frameGuardToggles[best[slot]]) / seconds;
-            char one[112] = {};
-            std::snprintf(one, sizeof(one), "%sUWorld%03X (%.0f change(s)/s, %u single-sample pulse(s))",
-                          list.empty() ? "" : ", ", static_cast<unsigned>(best[slot]), rate,
-                          static_cast<unsigned>(g_frameGuardPulses[best[slot]]));
-            list += one;
-        }
-        if (best[0] >= 0) {
-            g_frameGuardOffset = best[0];
-            DSH_INFO("puppetsession: frame guard: candidate byte(s) for the per-frame pass guard -- %s -- from %u "
-                     "samples over %.0f s; MARK ENTER will now say whether the guard was HIGH when a component's "
-                     "index was first seen lost",
-                     list.c_str(), static_cast<unsigned>(g_frameGuardSamples), seconds);
-        } else {
-            DSH_INFO("puppetsession: frame guard: NOT ONE of the world's first 0x%X bytes both changes at frame "
-                     "rate and comes back to its own value (%u samples over %.0f s) -- so either the guard is "
-                     "outside that range or there is no per-frame guard bit to see",
-                     static_cast<unsigned>(kFrameGuardScanBytes), static_cast<unsigned>(g_frameGuardSamples), seconds);
-            g_frameGuardOffset = -2;
-        }
-        std::memset(g_frameGuardPulses, 0, sizeof(g_frameGuardPulses));
-        std::memset(g_frameGuardToggles, 0, sizeof(g_frameGuardToggles));
-        g_frameGuardSamples = 0;
-        g_frameGuardStartMs = nowMs;
-    }
-    if (g_frameGuardOffset >= 0) {
-        const std::uint8_t value = bytes[static_cast<std::uint32_t>(g_frameGuardOffset)];
-        if (g_frameGuardSamples == 0) g_frameGuardBaseline = value;
-        g_frameGuardHigh = value != g_frameGuardBaseline;
-    }
-}
-
-constexpr std::size_t   kWriteRingMax = 4096;
-constexpr std::size_t   kResetRingMax = 8;
-constexpr std::size_t   kSeenIndexMax = 320;
-constexpr std::uint64_t kWritePumpPeriodMs = 2;
-constexpr std::uint64_t kWriteSiteReportPeriodMs = 10000;
 
 enum WriteSite {
     kWriteSiteFixHide = 0,
@@ -1350,114 +1142,14 @@ const char* write_site_name(int site) {
     }
 }
 
-struct WriteRecord {
-    std::uint64_t  ms = 0;
-    int            site = -1;
-    std::uintptr_t component = 0;
-    std::uint32_t  index = kQueueNotQueued;
-    QueueWhere     where = kQueueWhereUnknown;
-    int            numTransform = -1;
-    int            numGameThread = -1;
-    std::uint32_t  thread = 0;
-};
-WriteRecord  g_writeRing[kWriteRingMax] = {};
-std::size_t  g_writeRingCount = 0;
-std::size_t  g_writeRingNext = 0;
-
-std::uint64_t g_resetRing[kResetRingMax] = {};
-std::size_t   g_resetRingCount = 0;
-std::size_t   g_resetRingNext = 0;
-
-struct SeenIndex {
-    std::uintptr_t component = 0;
-    std::uint32_t  index = kQueueNotQueued;
-};
-SeenIndex    g_seenIndex[kSeenIndexMax] = {};
-std::size_t  g_seenIndexCount = 0;
-std::size_t  g_seenIndexNext = 0;
-
 std::uint32_t g_gtThreadId = 0;
-std::uint32_t g_writeSiteWrites[kWriteSiteCount] = {};
-std::uint32_t g_writeSiteOffGt[kWriteSiteCount] = {};
 bool          g_writeSiteWarned[kWriteSiteCount] = {};
-std::uint32_t g_writeRecordsFromMod = 0;
-std::uint32_t g_writeRecordsFromEngine = 0;
-std::uint64_t g_writePumpNextMs = 0;
-std::uint64_t g_writeSiteReportNextMs = 0;
-int           g_lastNumTransform = -1;
-int           g_lastNumGameThread = -1;
-bool          g_queueSampleTaken = false;
 
-void queue_nums_now(int& numTransform, int& numGameThread) {
-    numTransform = -1;
-    numGameThread = -1;
-    const std::uintptr_t world = dsh::reflect::live_world_address();
-    if (world < 0x10000) return;
-    const std::uint32_t offsets[2] = {
-        dsh::reflect::world_offsets::kComponentsNeedEndOfFrameUpdate,
-        dsh::reflect::world_offsets::kComponentsNeedEndOfFrameUpdateOnGameThread};
-    int* const out[2] = {&numTransform, &numGameThread};
-    for (int queue = 0; queue < 2; ++queue) {
-        struct Table {
-            std::uintptr_t data;
-            std::int32_t   num;
-            std::int32_t   max;
-        } table = {};
-        if (!dsh::reflect::read_process_bytes(world + offsets[queue], &table, sizeof(table))) continue;
-        if (table.num < 0 || table.num > 200000) continue;
-        *out[queue] = table.num;
-    }
-}
+std::vector<std::uintptr_t> g_fixMidProbe;
+std::uint64_t g_fixMidMs = 0;
 
-SeenIndex* seen_index_for(std::uintptr_t component) {
-    for (std::size_t i = 0; i < g_seenIndexCount; ++i) {
-        if (g_seenIndex[i].component == component) return &g_seenIndex[i];
-    }
-    return nullptr;
-}
-
-void observe_index_locked(int site, std::uintptr_t component, std::uint64_t nowMs, std::uint32_t thread,
-                          int numTransform, int numGameThread) {
-    if (component < 0x10000) return;
-    std::uint32_t index = kQueueNotQueued;
-    if (!dsh::reflect::read_process_bytes(component + kComponentQueueIndexOffset, &index, sizeof(index))) return;
-    SeenIndex* seen = seen_index_for(component);
-    if (seen == nullptr) {
-        if (g_seenIndexCount < kSeenIndexMax) {
-            seen = &g_seenIndex[g_seenIndexCount++];
-        } else {
-            seen = &g_seenIndex[g_seenIndexNext];
-            g_seenIndexNext = (g_seenIndexNext + 1) % kSeenIndexMax;
-        }
-        seen->component = component;
-        seen->index = index;
-        return;
-    }
-    if (index == seen->index) return;
-    seen->index = index;
-    if (index == kQueueNotQueued) return;
-
-    const QueueReading placed = queue_reading_of(component, index);
-    WriteRecord& record = g_writeRing[g_writeRingNext];
-    record.ms = nowMs;
-    record.site = site;
-    record.component = component;
-    record.index = index;
-    record.where = placed.where;
-    record.numTransform = numTransform;
-    record.numGameThread = numGameThread;
-    record.thread = thread;
-    g_writeRingNext = (g_writeRingNext + 1) % kWriteRingMax;
-    if (g_writeRingCount < kWriteRingMax) ++g_writeRingCount;
-    if (site >= 0) {
-        ++g_writeRecordsFromMod;
-    } else {
-        ++g_writeRecordsFromEngine;
-    }
-}
-
-void account_write_locked(int site, std::uint32_t thread) {
-
+void note_write_site(int site) {
+    const std::uint32_t thread = dsh::reflect::current_thread_id();
     const std::uint32_t owner = dsh::reflect::game_thread_owner_id();
     if (owner != 0) {
         g_gtThreadId = owner;
@@ -1465,157 +1157,13 @@ void account_write_locked(int site, std::uint32_t thread) {
         g_gtThreadId = thread;
     }
     if (site < 0 || site >= static_cast<int>(kWriteSiteCount)) return;
-    ++g_writeSiteWrites[site];
     if (thread == g_gtThreadId) return;
-    ++g_writeSiteOffGt[site];
     if (g_writeSiteWarned[site]) return;
     g_writeSiteWarned[site] = true;
-    DSH_WARN("puppetsession: WRITE OFF GT %s: this write ran on thread %u while the game thread is %u -- an engine "
-             "write from here can land inside the world's end-of-frame pass from a thread that is not allowed in it, "
-             "and that is one of the two ways a mark is lost for good",
+    DSH_WARN("puppetsession: WRITE OFF GT %s: this write ran on thread %u while the game thread is %u -- an "
+             "engine write from here can land inside the world's end-of-frame pass from a thread that is not "
+             "allowed in it, which is one of the two ways a write is lost for good",
              write_site_name(site), static_cast<unsigned>(thread), static_cast<unsigned>(g_gtThreadId));
-}
-
-void note_write_target(int site, std::uintptr_t component, std::uint64_t nowMs) {
-    const std::uint32_t thread = dsh::reflect::current_thread_id();
-    int numTransform = -1;
-    int numGameThread = -1;
-    queue_nums_now(numTransform, numGameThread);
-    const std::lock_guard<std::mutex> lock(g_writeRingMutex);
-    account_write_locked(site, thread);
-    observe_index_locked(site, component, nowMs, thread, numTransform, numGameThread);
-}
-
-void note_write_census(int site, std::uint64_t nowMs) {
-    const std::uint32_t thread = dsh::reflect::current_thread_id();
-    int numTransform = -1;
-    int numGameThread = -1;
-    queue_nums_now(numTransform, numGameThread);
-    const std::lock_guard<std::mutex> lock(g_writeRingMutex);
-    account_write_locked(site, thread);
-    for (const auto& entry : g_markWatch) {
-        observe_index_locked(site, entry.component, nowMs, thread, numTransform, numGameThread);
-    }
-}
-
-void write_pump(std::uint64_t nowMs) {
-    if (nowMs >= g_writePumpNextMs) {
-        g_writePumpNextMs = nowMs + kWritePumpPeriodMs;
-        int numTransform = -1;
-        int numGameThread = -1;
-        queue_nums_now(numTransform, numGameThread);
-        if (numTransform >= 0 || numGameThread >= 0) {
-            const std::lock_guard<std::mutex> lock(g_writeRingMutex);
-            if (g_queueSampleTaken && numTransform == 0 && numGameThread == 0 &&
-                (g_lastNumTransform > 0 || g_lastNumGameThread > 0)) {
-                g_resetRing[g_resetRingNext] = nowMs;
-                g_resetRingNext = (g_resetRingNext + 1) % kResetRingMax;
-                if (g_resetRingCount < kResetRingMax) ++g_resetRingCount;
-            }
-            g_lastNumTransform = numTransform;
-            g_lastNumGameThread = numGameThread;
-            g_queueSampleTaken = true;
-
-            for (const auto& entry : g_markWatch) {
-                observe_index_locked(-1, entry.component, nowMs, 0, numTransform, numGameThread);
-            }
-        }
-    }
-    if (g_writeSiteReportNextMs == 0) g_writeSiteReportNextMs = nowMs + kWriteSiteReportPeriodMs;
-    if (nowMs < g_writeSiteReportNextMs) return;
-    std::string line;
-    {
-        const std::lock_guard<std::mutex> lock(g_writeRingMutex);
-        g_writeSiteReportNextMs = nowMs + kWriteSiteReportPeriodMs;
-        for (int site = 0; site < static_cast<int>(kWriteSiteCount); ++site) {
-            if (g_writeSiteWrites[site] == 0) continue;
-            char one[96] = {};
-            std::snprintf(one, sizeof(one), "%s%s=%u (%u off the game thread)", line.empty() ? "" : " ",
-                          write_site_name(site), static_cast<unsigned>(g_writeSiteWrites[site]),
-                          static_cast<unsigned>(g_writeSiteOffGt[site]));
-            line += one;
-        }
-        if (!line.empty()) {
-            char tail[176] = {};
-            std::snprintf(tail, sizeof(tail),
-                          " ; index records: %u created by one of these writes, %u created with no mod write in "
-                          "flight (ring holds %u)",
-                          static_cast<unsigned>(g_writeRecordsFromMod),
-                          static_cast<unsigned>(g_writeRecordsFromEngine),
-                          static_cast<unsigned>(g_writeRingCount));
-            line += tail;
-        }
-    }
-    if (!line.empty()) DSH_INFO("puppetsession: WRITE SITES %s", line.c_str());
-}
-
-std::string write_ring_note(std::uintptr_t component, std::uint32_t index, std::uint64_t nowMs) {
-    char buf[600] = {};
-    {
-        const std::lock_guard<std::mutex> lock(g_writeRingMutex);
-        const WriteRecord* match = nullptr;
-        for (std::size_t i = 0; i < g_writeRingCount; ++i) {
-            const std::size_t slot = (g_writeRingNext + kWriteRingMax - 1 - i) % kWriteRingMax;
-            const WriteRecord& record = g_writeRing[slot];
-            if (record.component == component && record.index == index) {
-                match = &record;
-                break;
-            }
-        }
-        if (match == nullptr) {
-            std::snprintf(buf, sizeof(buf),
-                          "no mod write created this index: the ring holds %u record(s) (%u from a mod write, %u "
-                          "with no mod write in flight) and none of them is @0x%llX with index 0x%X -- so whatever "
-                          "granted it did so while no mod write was running",
-                          static_cast<unsigned>(g_writeRingCount),
-                          static_cast<unsigned>(g_writeRecordsFromMod),
-                          static_cast<unsigned>(g_writeRecordsFromEngine),
-                          static_cast<unsigned long long>(component), static_cast<unsigned>(index));
-            return buf;
-        }
-        std::uint64_t resetMs = 0;
-        for (std::size_t i = 0; i < g_resetRingCount; ++i) {
-            const std::size_t slot = (g_resetRingNext + kResetRingMax - 1 - i) % kResetRingMax;
-            if (g_resetRing[slot] >= match->ms) {
-                resetMs = g_resetRing[slot];
-                break;
-            }
-        }
-        const char* who = (match->site < 0) ? "the ENGINE (no mod write had claimed it)"
-                                           : write_site_name(match->site);
-
-        const char* where = (match->site < 0)
-                                ? "a thread this instrument did not record"
-                                : ((g_gtThreadId == 0 || match->thread == g_gtThreadId) ? "the game thread"
-                                                                                       : "ANOTHER THREAD");
-
-        const char* placed = match->where == kQueueWhereTransform    ? "its slot was in the TRANSFORM queue"
-                             : match->where == kQueueWhereGameThread ? "its slot was in the GAME-THREAD queue"
-                             : match->where == kQueueWhereLost       ? "its slot was in NEITHER queue"
-                                                                     : "the queue it went into was not readable";
-        if (resetMs == 0) {
-
-            const bool alreadyEmpty = (match->numTransform == 0 && match->numGameThread == 0);
-            std::snprintf(buf, sizeof(buf),
-                          "the index 0x%X was created %llu ms ago by %s on %s, when the queues read %d / %d, and %s; %s",
-                          static_cast<unsigned>(index), static_cast<unsigned long long>(nowMs - match->ms), who,
-                          where, match->numTransform, match->numGameThread, placed,
-                          alreadyEmpty ? "both queues were ALREADY empty when this was first seen, so the emptying "
-                                         "happened between the mark and that sample -- the pass, seen one sample late"
-                                       : "no queue emptying is in the ring after that");
-            return buf;
-        }
-        const std::uint64_t gap = resetMs - match->ms;
-        std::snprintf(buf, sizeof(buf),
-                      "the index 0x%X was created %llu ms ago by %s on %s, when the queues read %d / %d, and %s; both "
-                      "queues were EMPTIED %llu ms after that%s",
-                      static_cast<unsigned>(index), static_cast<unsigned long long>(nowMs - match->ms), who, where,
-                      match->numTransform, match->numGameThread, placed, static_cast<unsigned long long>(gap),
-                      gap <= 2 ? " -- SO THIS MARK WAS MADE INSIDE THE WORLD'S END-OF-FRAME PASS, and the pass "
-                                 "emptied the queue it was appended to"
-                               : "");
-    }
-    return buf;
 }
 
 struct RenderWatch {
@@ -1838,8 +1386,7 @@ void probe_render_transform(const std::string& labelIn, const char* what, std::u
         if (queue.where == kQueueWhereLost) {
             watch.queueStuck = true;
             queue_stuck_line(label, what, state.ownName, component, queue,
-                             (nowMs - watch.queueIndexSinceMs) / 1000,
-                             write_ring_note(component, queue.index, nowMs));
+                             (nowMs - watch.queueIndexSinceMs) / 1000);
         }
     }
 
@@ -2081,7 +1628,6 @@ std::string check_body_meshes(const std::string& label, std::uintptr_t machine,
 
         probe_render_transform(label, part.what, component, state, machine, dump);
 
-        mark_watch_note(part.what, component);
         char one[288] = {};
 
         std::uint32_t queueIndex = kQueueNotQueued;
@@ -2152,6 +1698,9 @@ std::string sprint_effect_text(std::uint64_t applied, std::uint64_t refused, std
 }
 
 struct PositionUpdate {
+    std::uint64_t               stampMs = 0;
+    StanceWireState             wire;
+
     float                       posM[3] = {0.0f, 0.0f, 0.0f};
 
     float                       yawRad = 0.0f;
@@ -2174,10 +1723,8 @@ struct PositionUpdate {
     float                       energyPreviousIntermission = 0.0f;
 
     std::uint8_t                frontWeaponIndex = kFrontWeaponNotRead;
-    dsh::game::FrontWeaponApplyResult appliedFrontWeapon;
     std::uintptr_t              weaponClass = 0;
 
-    dsh::game::EnergyTimerApplyResult appliedEnergyTimers;
 
     dsh::game::MovementInputs   movementInput;
 
@@ -2244,6 +1791,7 @@ bool module_walk_name(std::uintptr_t nameAddress, std::string& out);
 struct MachineBuildStats {
     bool        ranOnGameThread = false;
     bool        spawned = false;
+    bool        retryable = false;
     int         modulesMerged = 0;
 
     std::string report;
@@ -2253,10 +1801,6 @@ struct MachineBuildStats {
     bool                              arrivalValid = false;
     dsh::reflect::ModuleArrivalResult arrival;
 
-    dsh::game::ModuleComponentReport  moduleBefore;
-    dsh::game::ModuleComponentReport  moduleAfter;
-    bool                              moduleWalked = false;
-    std::string                       moduleWalkNote;
     std::uint64_t                     thrusterSlotBefore = 0;
     std::uint64_t                     thrusterSlotAfter = 0;
     bool                              thrusterSlotReadBefore = false;
@@ -2276,12 +1820,9 @@ std::vector<std::string> module_arrival_report(const MachineBuildStats& stats) {
 
         out.push_back(std::string("module arrival: NOT attempted, and NOTHING was measured -- ") +
                       (stats.spawned
-                           ? ("the machine spawned but the game filled none of its ten module pointers "
-                              "(or no 'DAThrusterModule' walk could be made of it), so there is no "
-                              "module the Blueprint side could be told about and the game's own OnRep "
-                              "was NOT called" +
-                              (stats.moduleWalkNote.empty() ? std::string()
-                                                            : ("; the walk refused: " + stats.moduleWalkNote)))
+                           ? ("the machine spawned but the game filled none of its ten module pointers, "
+                              "so there is no module the Blueprint side could be told about and the game's "
+                              "own OnRep was NOT called")
                            : "the machine did not spawn, so there is no module to announce") +
                       " (see the build's own lines above)");
         return out;
@@ -2322,9 +1863,7 @@ std::vector<std::string> module_arrival_report(const MachineBuildStats& stats) {
         out.push_back("module arrival: the call refused -- " + stats.arrival.note);
     }
     if (called >= 9) {
-        out.push_back("module arrival: all nine resolved and called and NOTHING was refused, so the "
-                      "count, the two Thruster-slot reads below and the two walks are a complete "
-                      "account of this step");
+        out.push_back("module arrival: all nine resolved and called and NOTHING was refused");
     }
 
     char slotLine[288];
@@ -2343,46 +1882,6 @@ std::vector<std::string> module_arrival_report(const MachineBuildStats& stats) {
                       : "");
     out.push_back(slotLine);
 
-    if (!stats.moduleWalked) {
-        out.push_back("module arrival: the puppet's thruster module could NOT be walked on either side "
-                      "of the calls -- " +
-                      (stats.moduleWalkNote.empty()
-                           ? std::string("the walk refused without a named reason")
-                           : stats.moduleWalkNote) +
-                      " -- so whether the calls changed the module is NOT measured by this run");
-        return out;
-    }
-
-    const std::vector<std::string> a = stats.moduleBefore.lines();
-    const std::vector<std::string> b = stats.moduleAfter.lines();
-    out.push_back("module arrival: the puppet's thruster module, walked immediately BEFORE the calls "
-                  "-- the same fields the two-second line prints:");
-    for (const std::string& line : a) out.push_back(" before | " + line);
-    out.push_back("module arrival: the puppet's thruster module, walked immediately AFTER the calls "
-                  "returned:");
-    for (const std::string& line : b) out.push_back(" after | " + line);
-
-    std::string changed;
-    const std::size_t common = a.size() < b.size() ? a.size() : b.size();
-    for (std::size_t i = 0; i < common; ++i) {
-        if (a[i] == b[i]) continue;
-        if (!changed.empty()) changed += "; ";
-        changed += "line " + std::to_string(i) + " was '" + a[i] + "' and is now '" + b[i] + "'";
-    }
-    if (a.size() != b.size()) {
-        if (!changed.empty()) changed += "; ";
-        changed += "the before walk printed " + std::to_string(a.size()) + " line(s) and the after walk "
-                   "printed " + std::to_string(b.size());
-    }
-    if (changed.empty()) {
-        out.push_back("module arrival: before-and-after verdict -- IDENTICAL: all " +
-                      std::to_string(a.size()) +
-                      " line(s) of the module walk, including every component's class, its activation "
-                      "bytes and the ModuleStatus block, read exactly the same before the nine calls "
-                      "and after them -- THE CALL CHANGED NOTHING THIS WALK MEASURES");
-    } else {
-        out.push_back("module arrival: before-and-after verdict -- CHANGED: " + changed);
-    }
     return out;
 }
 
@@ -2398,80 +1897,41 @@ MachineBuildStats build_machine(const dsh::reflect::MachineLoadout& loadout,
                  "be #1 only)", static_cast<unsigned long long>(count));
     }
     MachineBuildStats stats;
+    dsh::game::request_process_event_trace(GetTickCount64() + 400);
+    DSH_INFO("build: arming the ProcessEvent trace for this build -- every UFunction the game calls for "
+             "the first time in the next 400 ms is named, and only calls made on the game thread are "
+             "name of the function it died in rather than only game+0x26d7b3f");
     stats.ranOnGameThread = dsh::reflect::run_on_game_thread(
         [&]() {
             std::uintptr_t actor = 0;
             stats.spawned =
-                dsh::reflect::spawn_machine_with_loadout(loadout, actor, stats.report, stats.note);
+                dsh::reflect::spawn_machine_with_loadout(loadout, actor, stats.report, stats.note,
+                                                          stats.retryable);
             if (!stats.spawned || actor < 0x10000) return;
             actorsOut.push_back(actor);
 
             stats.modulesMerged = dsh::reflect::read_machine_modules(actor).nonNull;
 
             if (stats.modulesMerged > 0) {
-
-                static std::uintptr_t s_thrusterClass = 0;
-                static std::uintptr_t s_niagaraClass = 0;
-                static bool           s_checked = false;
-                if (!s_checked) {
-                    s_checked = true;
-                    s_thrusterClass = dsh::reflect::resolve_uclass_address(kWalkThrusterClass);
-                    s_niagaraClass = dsh::reflect::resolve_uclass_address(kWalkNiagaraClass);
-                }
-
                 std::uint64_t slotValue = 0;
                 stats.thrusterSlotReadBefore =
                     dsh::reflect::read_process_bytes(actor + dsh::game::kMachineThrusterOffset,
                                                      &slotValue, sizeof(slotValue));
                 stats.thrusterSlotBefore = static_cast<std::uint64_t>(slotValue);
 
-                bool walked = false;
-                if (s_thrusterClass != 0) {
-                    walked = dsh::game::module_component_dump(
-                        actor, "theirs", s_thrusterClass, s_niagaraClass, 0, &module_object_iterator,
-                        &dsh::reflect::read_process_bytes, &module_walk_name,
-                        &dsh::game::actor_class_chain_reaches, stats.moduleBefore);
-                    if (!walked) stats.moduleWalkNote = stats.moduleBefore.note;
-                } else {
-                    stats.moduleWalkNote =
-                        std::string("the '") + kWalkThrusterClass +
-                        "' UClass could not be resolved, so the module's own offsets cannot be checked "
-                        "and nothing was read from it on either side of the calls";
-                }
+                stats.arrivalValid = true;
+                dsh::reflect::module_call_arrival_notify(actor, stats.arrival);
 
-                if (walked) {
-
-                    stats.arrivalValid = true;
-
-                    dsh::reflect::module_call_arrival_notify(actor, stats.arrival);
-
-                    stats.moduleWalked = dsh::game::module_component_dump(
-                        actor, "theirs", s_thrusterClass, s_niagaraClass, 0, &module_object_iterator,
-                        &dsh::reflect::read_process_bytes, &module_walk_name,
-                        &dsh::game::actor_class_chain_reaches, stats.moduleAfter);
-                    if (!stats.moduleWalked && stats.moduleWalkNote.empty()) {
-                        stats.moduleWalkNote = stats.moduleAfter.note;
-                    }
-                    stats.thrusterSlotReadAfter =
-                        dsh::reflect::read_process_bytes(actor + dsh::game::kMachineThrusterOffset,
-                                                         &slotValue, sizeof(slotValue));
-                    stats.thrusterSlotAfter = static_cast<std::uint64_t>(slotValue);
-                }
+                stats.thrusterSlotReadAfter =
+                    dsh::reflect::read_process_bytes(actor + dsh::game::kMachineThrusterOffset,
+                                                     &slotValue, sizeof(slotValue));
+                stats.thrusterSlotAfter = static_cast<std::uint64_t>(slotValue);
             }
 
                     },
         30000);
     return stats;
 }
-
-constexpr std::uintptr_t kObjectNameOffset = 0x18;
-constexpr std::uintptr_t kObjectOuterOffset = 0x20;
-
-constexpr std::int32_t  kGameGObjects           = 0x04A73450;
-constexpr std::uint32_t kObjectChunkSize        = 0x10000;
-constexpr std::uint32_t kObjectItemsOffset      = 0x00;
-constexpr std::uint32_t kObjectCountOffset      = 0x14;
-constexpr std::uint32_t kObjectItemStride       = 0x18;
 
 inline constexpr const char* kWalkLabelMine   = "mine";
 inline constexpr const char* kWalkLabelTheirs = "theirs";
@@ -2493,14 +1953,14 @@ void module_object_iterator(std::uint32_t maxObjects,
 
     const std::uintptr_t base = dsh::reflect::main_module_base();
     if (base == 0) return;
-    const std::uintptr_t array = base + static_cast<std::uintptr_t>(kGameGObjects);
+    const std::uintptr_t array = base + static_cast<std::uintptr_t>(dsh::reflect::offsets::kGObjects);
     std::uint64_t chunkTable = 0;
     std::uint32_t numElements = 0;
-    if (!dsh::reflect::read_process_bytes(array + kObjectItemsOffset, &chunkTable, sizeof(chunkTable)) ||
+    if (!dsh::reflect::read_process_bytes(array + dsh::reflect::offsets::kObjectsOffset, &chunkTable, sizeof(chunkTable)) ||
         chunkTable < 0x10000) {
         return;
     }
-    if (!dsh::reflect::read_process_bytes(array + kObjectCountOffset, &numElements,
+    if (!dsh::reflect::read_process_bytes(array + dsh::reflect::offsets::kNumElementsOffset, &numElements,
                                           sizeof(numElements))) {
         return;
     }
@@ -2509,7 +1969,7 @@ void module_object_iterator(std::uint32_t maxObjects,
         std::uint64_t chunk = 0;
         if (!dsh::reflect::read_process_bytes(
                 static_cast<std::uintptr_t>(chunkTable) +
-                    static_cast<std::uintptr_t>(i / kObjectChunkSize) * 8,
+                    static_cast<std::uintptr_t>(i / dsh::reflect::offsets::kElementsPerChunk) * 8,
                 &chunk, sizeof(chunk)) ||
             chunk < 0x10000) {
             continue;
@@ -2517,14 +1977,14 @@ void module_object_iterator(std::uint32_t maxObjects,
         std::uint64_t obj = 0;
         if (!dsh::reflect::read_process_bytes(
                 static_cast<std::uintptr_t>(chunk) +
-                    static_cast<std::uintptr_t>(i % kObjectChunkSize) * kObjectItemStride,
+                    static_cast<std::uintptr_t>(i % dsh::reflect::offsets::kElementsPerChunk) * dsh::reflect::offsets::kObjectItemStride,
                 &obj, sizeof(obj))) {
             continue;
         }
         if (obj < 0x10000) continue;
         const auto address = static_cast<std::uintptr_t>(obj);
         std::uint64_t outer = 0;
-        if (!dsh::reflect::read_process_bytes(address + kObjectOuterOffset, &outer, sizeof(outer))) {
+        if (!dsh::reflect::read_process_bytes(address + dsh::reflect::offsets::kUObjectOuterOffset, &outer, sizeof(outer))) {
             continue;
         }
         ++visited;
@@ -2539,14 +1999,38 @@ struct ModuleWalkCache {
 };
 
 ModuleWalkCache& module_walk_cache(const std::string& label) {
-    static ModuleWalkCache mineCache;
-    static ModuleWalkCache theirsCache;
-    return (label == kWalkLabelMine) ? mineCache : theirsCache;
+
+    static std::unordered_map<std::string, ModuleWalkCache> caches;
+    return caches[label];
 }
 
-const dsh::game::ModuleComponentReport* cached_module_walk(const std::string& label) {
-    const ModuleWalkCache& cache = module_walk_cache(label);
-    return cache.haveList ? &cache.report : nullptr;
+void drop_doll_at(dsh::game::PuppetDolls& dolls, std::size_t slotIndex,
+                  std::vector<std::uintptr_t>& puppetActors, const char* reason) {
+    if (slotIndex >= dolls.slots().size()) return;
+    auto& slot = dolls.slots()[slotIndex];
+    if (!slot) return;
+    const std::vector<std::uintptr_t> victims = slot->actors;
+    slot.reset();
+
+    puppetActors.clear();
+    for (const auto& remain : dolls.slots()) {
+        if (remain && !remain->actors.empty()) {
+            puppetActors = remain->actors;
+            break;
+        }
+    }
+    std::vector<std::uintptr_t> ownersNow;
+    for (const auto& ownerSlot : dolls.slots()) {
+        if (ownerSlot && !ownerSlot->actors.empty()) {
+            ownersNow.push_back(ownerSlot->actors.front());
+        }
+    }
+    dsh::game::set_puppet_owners(ownersNow.data(), ownersNow.size());
+    if (!victims.empty()) {
+        const std::string why = reason != nullptr ? reason : "";
+        dsh::reflect::run_on_game_thread(
+            [victims, why]() { dsh::reflect::puppet_destroy_actors(victims, why.c_str()); }, 2000);
+    }
 }
 
 std::vector<std::string> thruster_module_walk(std::uintptr_t machine, const std::string& label,
@@ -2623,7 +2107,7 @@ std::vector<std::string> thruster_module_walk(std::uintptr_t machine, const std:
                     out.push_back(cost);
                 } else {
                     out.push_back(
-                        "class fields: NOT listed -- the module's own UObject::Class at could not be "
+                        "class fields: NOT listed -- the module's own UObject::Class could not be "
                         "read, and a listing of nothing would read as a class that has no fields");
                 }
             }
@@ -2709,353 +2193,6 @@ bool puppet_write_aim_pitch(std::uintptr_t machine, float pitchRad) {
                 wrote;
     }
     return wrote;
-}
-
-constexpr std::uintptr_t kProbeHeadsetOffset = 0x15E8;
-constexpr std::uintptr_t kProbeLeftRearWeaponOffset = 0x1610;
-constexpr std::uintptr_t kProbeRightRearWeaponOffset = 0x1618;
-constexpr std::uintptr_t kProbeCurrentFrontWeaponOffset = 0x1630;
-constexpr std::uintptr_t kWeaponLookAtOffset = 0x0228;
-constexpr std::uintptr_t kLookAtTargetOffset = 0x01F8;
-
-struct LookAtTargetView {
-    bool  component = false;
-    int   type = -1;
-    float location[3] = {0.0f, 0.0f, 0.0f};
-    bool  actor = false;
-
-    bool  rotOk = false;
-    float relativeRotation[3] = {0.0f, 0.0f, 0.0f};
-    float disableOffsetRangeWeight = 0.0f;
-    int   waitingType = -1;
-    float yawSpeed = 0.0f;
-    int   yawClamp = -1;
-    float yawMin = 0.0f;
-    float yawMax = 0.0f;
-    float pitchSpeed = 0.0f;
-};
-
-LookAtTargetView read_lookat_target(std::uintptr_t weapon) {
-    LookAtTargetView out;
-    if (weapon < 0x10000) return out;
-    std::uint64_t component = 0;
-    if (!dsh::reflect::read_process_bytes(weapon + kWeaponLookAtOffset, &component, sizeof(component)) ||
-        component < 0x10000) {
-        return out;
-    }
-    out.component = true;
-    const auto lookAt = static_cast<std::uintptr_t>(component);
-    {
-        float rotation[3] = {0.0f, 0.0f, 0.0f};
-        if (dsh::reflect::read_process_bytes(lookAt + 0x0128, rotation, sizeof(rotation))) {
-            std::memcpy(out.relativeRotation, rotation, sizeof(rotation));
-            out.rotOk = true;
-        }
-    }
-    (void)dsh::reflect::read_process_bytes(lookAt + 0x0248, &out.disableOffsetRangeWeight,
-                                           sizeof(out.disableOffsetRangeWeight));
-    std::uint8_t waiting = 0;
-    if (dsh::reflect::read_process_bytes(lookAt + 0x0274, &waiting, sizeof(waiting))) {
-        out.waitingType = static_cast<int>(waiting);
-    }
-
-    {
-        float value = 0.0f;
-        if (dsh::reflect::read_process_bytes(lookAt + 0x0264, &value, sizeof(value))) out.yawSpeed = value;
-        std::uint8_t clampFlag = 0;
-        if (dsh::reflect::read_process_bytes(lookAt + 0x0268, &clampFlag, sizeof(clampFlag))) {
-            out.yawClamp = static_cast<int>(clampFlag);
-        }
-        if (dsh::reflect::read_process_bytes(lookAt + 0x026C, &value, sizeof(value))) out.yawMin = value;
-        if (dsh::reflect::read_process_bytes(lookAt + 0x0270, &value, sizeof(value))) out.yawMax = value;
-        if (dsh::reflect::read_process_bytes(lookAt + 0x0250, &value, sizeof(value))) out.pitchSpeed = value;
-    }
-    unsigned char block[0x28] = {};
-    if (!dsh::reflect::read_process_bytes(lookAt + kLookAtTargetOffset, block, sizeof(block))) {
-        return out;
-    }
-    out.type = static_cast<int>(block[0]);
-    std::memcpy(out.location, block + 0x04, sizeof(out.location));
-    std::uint64_t actor = 0;
-    std::memcpy(&actor, block + 0x10, sizeof(actor));
-    out.actor = actor >= 0x10000;
-    return out;
-}
-
-float part_relative_yaw(std::uintptr_t part, float bodyYawDeg) {
-    if (part < 0x10000) return 999.0f;
-    dsh::reflect::ActorPlacement placement;
-    std::string note;
-    if (!dsh::reflect::read_actor_placement(part, placement, note)) return 999.0f;
-    float relative = placement.yaw - bodyYawDeg;
-    while (relative > 180.0f) relative -= 360.0f;
-    while (relative < -180.0f) relative += 360.0f;
-    return relative;
-}
-
-std::string relative_yaw_text(float value) {
-    if (value > 900.0f) return "n/a";
-    char text[24];
-    std::snprintf(text, sizeof(text), "%+.1f", static_cast<double>(value));
-    return text;
-}
-
-std::string lookat_text(const LookAtTargetView& view) {
-    if (!view.component) return "no component";
-    if (view.type < 0) return "component, block unreadable";
-    char text[320];
-    std::snprintf(text, sizeof(text),
-                  "type %d at (%.0f, %.0f, %.0f)%s; comp rot %s (%.1f, %.1f, %.1f), weight %.2f, wait %d, "
-                  "yaw(speed %.1f clamp %d %.1f..%.1f) pitch speed %.1f",
-                  view.type, static_cast<double>(view.location[0]), static_cast<double>(view.location[1]),
-                  static_cast<double>(view.location[2]), view.actor ? " on an ACTOR" : ", no actor",
-                  view.rotOk ? "read" : "n/a", static_cast<double>(view.relativeRotation[0]),
-                  static_cast<double>(view.relativeRotation[1]),
-                  static_cast<double>(view.relativeRotation[2]),
-                  static_cast<double>(view.disableOffsetRangeWeight), view.waitingType,
-                  static_cast<double>(view.yawSpeed), view.yawClamp, static_cast<double>(view.yawMin),
-                  static_cast<double>(view.yawMax), static_cast<double>(view.pitchSpeed));
-    return text;
-}
-
-void log_aim_geometry(std::uintptr_t machine, const char* label, const char* rolePrefix) {
-    if (machine < 0x10000) return;
-    dsh::reflect::ActorPlacement body;
-    std::string note;
-    if (!dsh::reflect::read_actor_placement(machine, body, note)) {
-        DSH_INFO("aim%s: %s: the machine's own rotation could not be read (%s)", rolePrefix, label,
-                 note.c_str());
-        return;
-    }
-    float controlYaw = 999.0f;
-    std::uint64_t controller = 0;
-    if (dsh::reflect::read_process_bytes(machine + dsh::game::kPawnControllerOffset, &controller,
-                                         sizeof(controller)) &&
-        controller >= 0x10000) {
-        float yawDeg = 0.0f;
-        if (dsh::reflect::read_process_bytes(
-                static_cast<std::uintptr_t>(controller) + dsh::game::kControllerControlRotationOffset + 4,
-                &yawDeg, sizeof(yawDeg))) {
-            controlYaw = yawDeg;
-        }
-    }
-    std::uint64_t humanoid = 0, headset = 0, front = 0, leftRear = 0, rightRear = 0;
-    (void)dsh::reflect::read_process_bytes(machine + kMachineHumanoidOffset, &humanoid, sizeof(humanoid));
-    (void)dsh::reflect::read_process_bytes(machine + kProbeHeadsetOffset, &headset, sizeof(headset));
-    (void)dsh::reflect::read_process_bytes(machine + kProbeCurrentFrontWeaponOffset, &front, sizeof(front));
-    (void)dsh::reflect::read_process_bytes(machine + kProbeLeftRearWeaponOffset, &leftRear,
-                                           sizeof(leftRear));
-    (void)dsh::reflect::read_process_bytes(machine + kProbeRightRearWeaponOffset, &rightRear,
-                                           sizeof(rightRear));
-    char controlText[32];
-    if (controlYaw > 900.0f) {
-        std::snprintf(controlText, sizeof(controlText), "n/a (no controller)");
-    } else {
-        std::snprintf(controlText, sizeof(controlText), "%.1f", static_cast<double>(controlYaw));
-    }
-    DSH_INFO("%saim: %s: control yaw %s, body yaw %.1f; relative yaw -- humanoid %s, headset %s, front weapon "
-             "%s, left rear %s, right rear %s; shoulder LookAt -- left %s, right %s",
-             rolePrefix, label, controlText, static_cast<double>(body.yaw),
-             relative_yaw_text(part_relative_yaw(static_cast<std::uintptr_t>(humanoid), body.yaw)).c_str(),
-             relative_yaw_text(part_relative_yaw(static_cast<std::uintptr_t>(headset), body.yaw)).c_str(),
-             relative_yaw_text(part_relative_yaw(static_cast<std::uintptr_t>(front), body.yaw)).c_str(),
-             relative_yaw_text(part_relative_yaw(static_cast<std::uintptr_t>(leftRear), body.yaw)).c_str(),
-             relative_yaw_text(part_relative_yaw(static_cast<std::uintptr_t>(rightRear), body.yaw)).c_str(),
-             lookat_text(read_lookat_target(static_cast<std::uintptr_t>(leftRear))).c_str(),
-             lookat_text(read_lookat_target(static_cast<std::uintptr_t>(rightRear))).c_str());
-}
-
-constexpr const char* kHumanoidWatchVars[] = {"Yaw", "NewYaw", "Pitch", "NewPitch"};
-constexpr const char* kLegWatchVars[] = {"TurnAngle", "TrunDirection", "CurrentAnimState",
-                                         "StoredAnimationState", "Direction", "LastControllerRotationZ"};
-
-using AnimWatchState = std::unordered_map<std::uintptr_t, std::unordered_map<std::string, std::string>>;
-
-void watch_one_anim(std::uintptr_t instance, const char* label, const char* which, const char* rolePrefix,
-                    const char* const* names, std::size_t nameCount, AnimWatchState& state,
-                    std::uint32_t& linesLeft) {
-    if (instance < 0x10000 || linesLeft == 0) return;
-    std::uint64_t classRaw = 0;
-    if (!dsh::reflect::read_process_bytes(instance + 0x0010, &classRaw, sizeof(classRaw)) ||
-        classRaw < 0x10000) {
-        return;
-    }
-    std::uintptr_t klass = static_cast<std::uintptr_t>(classRaw);
-    std::unordered_map<std::string, std::string>& previous = state[instance];
-    for (int depth = 0; klass >= 0x10000 && depth < 4; ++depth) {
-        std::string note;
-
-        const auto rows = dsh::reflect::class_property_values(klass, instance, 400, note);
-        for (const std::string& row : rows) {
-            for (std::size_t i = 0; i < nameCount; ++i) {
-                const std::string quoted = std::string("'") + names[i] + "'";
-                if (row.rfind(quoted, 0) != 0) continue;
-                const auto it = previous.find(names[i]);
-                if (it != previous.end() && it->second == row) break;
-                previous[names[i]] = row;
-                if (linesLeft == 0) return;
-                --linesLeft;
-                DSH_INFO("%s anim watch: %s: %s %s", rolePrefix, label, which, row.c_str());
-                break;
-            }
-        }
-        std::uint64_t super = 0;
-        if (!dsh::reflect::read_process_bytes(klass + 0x0040, &super, sizeof(super))) return;
-        klass = static_cast<std::uintptr_t>(super);
-    }
-}
-
-void watch_anim_graph(std::uintptr_t owner, const char* label, const char* which, const char* rolePrefix,
-                      const char* const* names, std::size_t nameCount, AnimWatchState& state,
-                      std::uint32_t& linesLeft) {
-    if (owner < 0x10000 || linesLeft == 0) return;
-    std::uint64_t meshRaw = 0;
-    if (!dsh::reflect::read_process_bytes(owner + 0x0280, &meshRaw, sizeof(meshRaw)) || meshRaw < 0x10000) {
-        return;
-    }
-    const auto mesh = static_cast<std::uintptr_t>(meshRaw);
-    std::uint64_t animRaw = 0;
-    if (!dsh::reflect::read_process_bytes(mesh + 0x06B0, &animRaw, sizeof(animRaw)) || animRaw < 0x10000) {
-        return;
-    }
-    watch_one_anim(static_cast<std::uintptr_t>(animRaw), label, which, rolePrefix, names, nameCount, state,
-                   linesLeft);
-    std::uint64_t linkedData = 0;
-    std::uint32_t linkedNum = 0;
-    if (!dsh::reflect::read_process_bytes(mesh + 0x0730, &linkedData, sizeof(linkedData)) ||
-        !dsh::reflect::read_process_bytes(mesh + 0x0738, &linkedNum, sizeof(linkedNum))) {
-        return;
-    }
-    if (linkedNum > 3) linkedNum = 3;
-    for (std::uint32_t i = 0; i < linkedNum; ++i) {
-        std::uint64_t instRaw = 0;
-        const auto slot = static_cast<std::uintptr_t>(linkedData) + static_cast<std::uintptr_t>(i) * 8u;
-        if (!dsh::reflect::read_process_bytes(slot, &instRaw, sizeof(instRaw)) || instRaw < 0x10000) continue;
-        watch_one_anim(static_cast<std::uintptr_t>(instRaw), label, which, rolePrefix, names, nameCount, state,
-                       linesLeft);
-    }
-}
-
-void dump_anim_instance(std::uintptr_t inst, const char* label, const char* rolePrefix, const char* which,
-                        std::uint32_t rowBudget) {
-    std::uint64_t classRaw = 0;
-    if (!dsh::reflect::read_process_bytes(inst + 0x0010, &classRaw, sizeof(classRaw)) ||
-        classRaw < 0x10000) {
-        DSH_INFO("animports%s: %s: %s 0x%llX has no readable class -- nothing asked", rolePrefix, label,
-                 which, static_cast<unsigned long long>(inst));
-        return;
-    }
-    DSH_INFO("animports%s: %s: %s '%s' [%s]", rolePrefix, label, which,
-             dsh::reflect::object_own_name(inst).c_str(),
-             dsh::reflect::object_class_name(inst).c_str());
-    std::uintptr_t klass = static_cast<std::uintptr_t>(classRaw);
-    for (int depth = 0; klass >= 0x10000 && depth < 4; ++depth) {
-        std::string note;
-
-        const auto lines = dsh::reflect::class_property_values(klass, inst, 400, note);
-        std::vector<const std::string*> kept;
-        for (const std::string& line : lines) {
-            if (line.rfind("'AnimGraphNode_", 0) == 0) continue;
-            if (line.rfind("'UberGraphFrame'", 0) == 0) continue;
-            kept.push_back(&line);
-        }
-        const std::string headerNote = note.empty() ? std::string() : ("; " + note);
-        DSH_INFO("animports%s: %s: %s class '%s' [%s] -- %zu row(s), %zu variable(s)%s", rolePrefix,
-                 label, which, dsh::reflect::object_own_name(klass).c_str(),
-                 dsh::reflect::object_class_name(klass).c_str(), lines.size(), kept.size(),
-                 headerNote.c_str());
-        for (const std::string* line : kept) {
-            if (rowBudget == 0) break;
-            DSH_INFO("animports%s: %s: %s %s", rolePrefix, label, which, line->c_str());
-            --rowBudget;
-        }
-        if (rowBudget == 0) return;
-        std::uint64_t super = 0;
-        if (!dsh::reflect::read_process_bytes(klass + 0x0040, &super, sizeof(super))) return;
-        klass = static_cast<std::uintptr_t>(super);
-    }
-}
-
-void dump_anim_table_from(std::uintptr_t owner, const char* ownerRole, const char* label,
-                          const char* rolePrefix, std::uint32_t rowBudget) {
-    if (owner < 0x10000) {
-        DSH_INFO("animports%s: %s: no %s actor, so there is no mesh to ask", rolePrefix, label, ownerRole);
-        return;
-    }
-    std::uint64_t meshRaw = 0;
-    if (!dsh::reflect::read_process_bytes(owner + 0x0280, &meshRaw, sizeof(meshRaw)) ||
-        meshRaw < 0x10000) {
-        DSH_INFO("animports%s: %s: %s '%s' [%s] has no Mesh at (read 0x%llX)", rolePrefix, label,
-                 ownerRole, dsh::reflect::object_own_name(owner).c_str(),
-                 dsh::reflect::object_class_name(owner).c_str(),
-                 static_cast<unsigned long long>(meshRaw));
-        return;
-    }
-    const auto mesh = static_cast<std::uintptr_t>(meshRaw);
-    std::uint64_t animRaw = 0;
-    if (!dsh::reflect::read_process_bytes(mesh + 0x06B0, &animRaw, sizeof(animRaw)) || animRaw < 0x10000) {
-        DSH_INFO("animports%s: %s: mesh '%s' has no AnimScriptInstance at (read 0x%llX) -- this "
-                 "%s is NOT running an animation graph, which is a different answer from a graph "
-                 "that runs and holds zeros",
-                 rolePrefix, label, dsh::reflect::object_own_name(mesh).c_str(),
-                 static_cast<unsigned long long>(animRaw), ownerRole);
-        return;
-    }
-    const auto anim = static_cast<std::uintptr_t>(animRaw);
-
-    std::uint8_t remoteViewPitch = 0;
-    dsh::reflect::read_process_bytes(owner + dsh::game::kPawnRemoteViewPitchOffset, &remoteViewPitch,
-                                     sizeof(remoteViewPitch));
-    DSH_INFO("animports%s: %s: %s '%s' -> mesh '%s' -> anim '%s' [%s]; RemoteViewPitch = %u",
-             rolePrefix, label, ownerRole, dsh::reflect::object_own_name(owner).c_str(),
-             dsh::reflect::object_own_name(mesh).c_str(), dsh::reflect::object_own_name(anim).c_str(),
-             dsh::reflect::object_class_name(anim).c_str(), static_cast<unsigned>(remoteViewPitch));
-
-    dump_anim_instance(anim, label, rolePrefix, "anim", rowBudget);
-
-    std::uint64_t linkedData = 0;
-    std::uint32_t linkedNum = 0;
-    std::uint32_t linkedMax = 0;
-    if (!dsh::reflect::read_process_bytes(mesh + 0x0730, &linkedData, sizeof(linkedData)) ||
-        !dsh::reflect::read_process_bytes(mesh + 0x0738, &linkedNum, sizeof(linkedNum)) ||
-        !dsh::reflect::read_process_bytes(mesh + 0x073C, &linkedMax, sizeof(linkedMax))) {
-        DSH_INFO("animports%s: %s: LinkedInstances at is NOT READABLE", rolePrefix, label);
-        return;
-    }
-    DSH_INFO("animports%s: %s: linked instances: Num=%u Max=%u (at)", rolePrefix, label,
-             static_cast<unsigned>(linkedNum), static_cast<unsigned>(linkedMax));
-    if (linkedNum > 3) linkedNum = 3;
-    for (std::uint32_t i = 0; i < linkedNum; ++i) {
-        std::uint64_t instRaw = 0;
-        const auto slot = static_cast<std::uintptr_t>(linkedData) + static_cast<std::uintptr_t>(i) * 8u;
-        if (!dsh::reflect::read_process_bytes(slot, &instRaw, sizeof(instRaw)) || instRaw < 0x10000) {
-            DSH_INFO("animports%s: %s: linked[%u]: null or not readable", rolePrefix, label,
-                     static_cast<unsigned>(i));
-            continue;
-        }
-        dump_anim_instance(static_cast<std::uintptr_t>(instRaw), label, rolePrefix, "linked",
-                           rowBudget / 2);
-    }
-}
-
-void dump_anim_table(std::uintptr_t machine, const char* label, const char* rolePrefix) {
-    if (machine < 0x10000) {
-        DSH_INFO("animports%s: %s: no machine actor, so there is no humanoid to ask", rolePrefix, label);
-        return;
-    }
-    std::uint64_t humanoidRaw = 0;
-    if (!dsh::reflect::read_process_bytes(machine + kMachineHumanoidOffset, &humanoidRaw,
-                                          sizeof(humanoidRaw)) ||
-        humanoidRaw < 0x10000) {
-        DSH_INFO("animports%s: %s: machine 0x%llX has no Humanoid at %llX (read 0x%llX)", rolePrefix,
-                 label, static_cast<unsigned long long>(machine),
-                 static_cast<unsigned long long>(kMachineHumanoidOffset),
-                 static_cast<unsigned long long>(humanoidRaw));
-        return;
-    }
-
-    dump_anim_table_from(static_cast<std::uintptr_t>(humanoidRaw), "humanoid", label, rolePrefix, 80);
-    dump_anim_table_from(machine, "pawn", label, rolePrefix, 160);
 }
 
 enum class ActionModuleKind : int {
@@ -3179,8 +2316,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
     g_sessionStopRequested = false;
     g_sessionStopReason.clear();
 
-    g_ammoCreatedPublished.store(0, std::memory_order_release);
-
     constexpr std::uint8_t kMaxLabel = 8;
     static const char* const kHostLabel = "puppetsession[host]:";
     static const char* const kLabels[kMaxLabel + 1] = {
@@ -3232,8 +2367,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
             r.detail = "expected an address and a port to join";
             DSH_ERROR("puppetsession: %s", r.detail.c_str());
             transport->stop_background();
-        transport->stop_background();
-    transport->close();
+            transport->close();
             return r;
         }
         sockaddr_in hostAddr{};
@@ -3440,7 +2574,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
 
     std::vector<std::uintptr_t> puppetActors;
 
-    bool ammoProbeDone[kAmmoProbeSlots] = {};
 
     struct DollDiag {
 
@@ -3466,8 +2599,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
         std::uint64_t velocityAppliedWindow = 0;
         std::uint64_t survivorHitsWindow = 0;
         std::uint64_t survivorMissesWindow = 0;
-
-        std::uint8_t  peerModeAtLastApply = 0;
 
         std::uint8_t                  weaponLastReceivedIndex = kFrontWeaponNotRead;
         bool                          weaponLastReceivedValid = false;
@@ -3500,6 +2631,12 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
         const std::size_t slot = peer.value < dollDiag.size() ? peer.value : 0;
         return dollDiag[slot];
     };
+    std::array<std::deque<std::shared_ptr<PositionUpdate>>, dsh::game::PuppetDolls::kSlots> dollPending{};
+    const auto doll_pending =
+        [&dollPending](dsh::PeerId peer) -> std::deque<std::shared_ptr<PositionUpdate>>& {
+        const std::size_t slot = peer.value < dollPending.size() ? peer.value : 0;
+        return dollPending[slot];
+    };
     bool placedOnce = false;
     bool warnedNoGameThread = false;
 
@@ -3513,14 +2650,14 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
              "guard was written for happened on a transition, and whether the world pointer moves is the "
              "measurement that decides what the guard should watch.",
              static_cast<unsigned long long>(sessionWorld));
+    DSH_INFO("puppetsession: the health mirror starts from live objects: its caches are dropped now, and "
+             "the world they will be keyed to is the local pawn's world 0x%llX (the cached first-World is "
+             "0x%llX)",
+             static_cast<unsigned long long>(dsh::reflect::player_world()),
+             static_cast<unsigned long long>(sessionWorld));
+    dsh::game::health_sync_reset();
     std::uint64_t nextManifest = runStart;
     std::uint64_t lastPeerLog = runStart;
-
-    int animProbeDumps = 0;
-    bool animProbeSawPuppet = false;
-
-    AnimWatchState animWatch;
-    std::uint32_t animWatchLinesLeft = 300;
 
     bool          missionListAsked   = false;
     bool          missionListArrived = false;
@@ -3539,7 +2676,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
     std::uint32_t healthBroadcastsReceived = 0;
     std::uint32_t healthReportsReceived = 0;
     std::uint32_t healthReportsRefused = 0;
-    std::uint32_t healthEntriesAppliedOnHost = 0;
 
     std::uint64_t nextTargetModelMs = runStart;
     std::uint64_t nextTargetModelReportMs = runStart;
@@ -3549,9 +2685,8 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
     std::uint32_t targetModelReports = 0;
     std::string   targetModelPuppetName;
     std::uint32_t healthBroadcastsRefused = 0;
-    std::uint32_t healthEntriesApplied = 0;
     std::uint32_t healthEntriesFailedToWrite = 0;
-    std::uint32_t healthEntriesNotInMyLevels = 0;    constexpr std::uint64_t kHealthBroadcastFullMs = 1000;
+    constexpr std::uint64_t kHealthBroadcastFullMs = 1000;
     std::uint64_t nextHealthBroadcast = runStart;
     std::uint64_t nextHealthBroadcastFull = runStart;
     constexpr std::uint64_t kHealthReportMs = 100;
@@ -3559,7 +2694,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
     std::uint32_t healthReportSequence = 1;
     std::uint32_t healthReportsSent = 0;
     std::uint32_t healthEntriesReported = 0;
-    std::uint32_t healthBroadcastFulls = 0;
     std::uint32_t healthBroadcastSequence = 1;
     std::uint32_t healthBroadcastsSent = 0;
     std::uint32_t healthEntriesSent = 0;
@@ -3667,6 +2801,15 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
     std::uint64_t itemNoteCount = 0;
 
     std::uint64_t supplyNoteCount = 0;
+    struct DeferredAmmo {
+        dsh::net::Datagram datagram;
+        std::uint64_t       dueAtMs = 0;
+    };
+    std::vector<DeferredAmmo> deferredAmmo;
+    std::uint64_t ammoDeferred = 0;
+    std::uint64_t ammoDeferredDropped = 0;
+    std::uint64_t ammoHoldNotes = 0;
+
     std::uint64_t shotEventsReceived = 0;
     std::uint64_t actionDuplicates = 0;
     std::uint64_t actionIgnored = 0;
@@ -3693,6 +2836,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
     std::uint32_t ammoDamageLines = 0;
 
     std::unordered_map<std::uintptr_t, std::string> ammoPathCache;
+    std::unordered_set<std::string>                 ammoUnnamedClasses;
 
     bool ammoFunctionResolved = false;
 
@@ -3720,13 +2864,9 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
     std::uint64_t sprintEffectRemovalFailures = 0;
     std::uint64_t sprintEffectRetryWarnings = 0;
 
-    std::atomic<bool> sprintEdgeForAnimation{false};
-
     bool sprintDelegatesPrinted = false;
 
     bool exclusiveDelegatesPrinted = false;
-
-    bool              animProbeRearmed = false;
 
     dsh::game::MachineMovementState hostMovement;
     float hostWindowMaxSpeed = 0.0f;
@@ -3813,12 +2953,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
     std::uintptr_t localPawnMachine = 0;
     std::string    localPawnRefusal = "the local pawn has not been looked for yet";
 
-    dsh::game::ObservedWatch watch;
-    dsh::game::WatchModuleKey watchModuleKey;
-    bool          watchStarted = false;
-    std::uint64_t watchBeginMillis = 0;
-    std::uint64_t watchBeginDatagram = 0;
-    std::vector<dsh::game::WatchChange> watchTrace;
 
     {
         const auto resolveOn = [](std::uintptr_t cls, const char* name) -> std::uintptr_t {
@@ -3938,74 +3072,53 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                          g_poseLastRefusal.c_str());
 
                 std::size_t interpBuffered = 0;
-                dsh::sync::PoseInterpolator::Stats interpTotals;
-                for (const auto& slot : dolls.slots()) {
+                std::size_t puppetCount = 0;
+                for (auto& slot : dolls.slots()) {
                     if (!slot) continue;
+                    ++puppetCount;
                     interpBuffered += slot->interp.buffered();
-                    const auto one = slot->interp.stats();
-                    interpTotals.interpolatedFrames += one.interpolatedFrames;
-                    interpTotals.extrapolatedFrames += one.extrapolatedFrames;
-                    interpTotals.frozenFrames += one.frozenFrames;
-                    interpTotals.noDataFrames += one.noDataFrames;
-                    interpTotals.staleFrames += one.staleFrames;
-                    interpTotals.pushed += one.pushed;
-                    interpTotals.discardedTooOld += one.discardedTooOld;
-                    interpTotals.discardedOverflow += one.discardedOverflow;
-                    interpTotals.replacedDuplicate += one.replacedDuplicate;
-                }
-                DSH_INFO("interp: %llu applied (%llu dropped by the game thread), %zu buffered; since the "
-                         "session started: %llu interpolated, %llu extrapolated, %llu FROZEN, %llu with no "
-                         "data, %llu stale, %llu sample(s) pushed, %llu too old, %llu overflow, %llu "
-                         "duplicate stamp(s)",
-                         static_cast<unsigned long long>(interpApplied),
-                         static_cast<unsigned long long>(interpDropped), interpBuffered,
-                         static_cast<unsigned long long>(interpTotals.interpolatedFrames),
-                         static_cast<unsigned long long>(interpTotals.extrapolatedFrames),
-                         static_cast<unsigned long long>(interpTotals.frozenFrames),
-                         static_cast<unsigned long long>(interpTotals.noDataFrames),
-                         static_cast<unsigned long long>(interpTotals.staleFrames),
-                         static_cast<unsigned long long>(interpTotals.pushed),
-                         static_cast<unsigned long long>(interpTotals.discardedTooOld),
-                         static_cast<unsigned long long>(interpTotals.discardedOverflow),
-                         static_cast<unsigned long long>(interpTotals.replacedDuplicate));
 
-                {
-                    dsh::sync::PlaybackClock::Stats clockTotals;
-                    std::int64_t worstRequest = 0;
-                    std::int64_t worstStepBack = 0;
-                    double rateSum = 0.0;
-                    std::size_t rateCount = 0;
-                    for (const auto& slot : dolls.slots()) {
-                        if (!slot) continue;
-                        const auto one = slot->clock.stats();
-                        clockTotals.arrivals += one.arrivals;
-                        clockTotals.rateEstimates += one.rateEstimates;
-                        clockTotals.advances += one.advances;
-                        clockTotals.backwardRequests += one.backwardRequests;
-                        clockTotals.backwardTotalMs += one.backwardTotalMs;
-                        if (one.worstBackwardMs > worstRequest) worstRequest = one.worstBackwardMs;
-                        clockTotals.backSteps += one.backSteps;
-                        if (one.worstStepBackMs > worstStepBack) worstStepBack = one.worstStepBackMs;
-                        clockTotals.resyncs += one.resyncs;
-                        if (slot->clock.running()) {
-                            rateSum += slot->clock.rate();
-                            ++rateCount;
-                        }
-                    }
-                    DSH_INFO("render clock: the old formula would have pulled the render time BACKWARD %llu "
-                             "time(s) -- %lld ms in total, worst %lld ms; this clock stepped back %llu time(s), "
-                             "worst %lld ms, and resynced %llu time(s); the sender's rate measures %.3f stamp(s) "
-                             "per ms of real time, over %llu estimate(s) from %llu arrival(s)",
-                             static_cast<unsigned long long>(clockTotals.backwardRequests),
-                             static_cast<long long>(clockTotals.backwardTotalMs),
-                             static_cast<long long>(worstRequest),
-                             static_cast<unsigned long long>(clockTotals.backSteps),
-                             static_cast<long long>(worstStepBack),
-                             static_cast<unsigned long long>(clockTotals.resyncs),
-                             rateCount == 0 ? 0.0 : rateSum / static_cast<double>(rateCount),
-                             static_cast<unsigned long long>(clockTotals.rateEstimates),
-                             static_cast<unsigned long long>(clockTotals.arrivals));
+                    const dsh::sync::PlayoutClock::Stats cs = slot->clock.stats();
+                    const dsh::sync::PoseInterpolator::Stats is = slot->interp.stats();
+                    const double drawnAverage =
+                        cs.drawnSamples == 0 ? 0.0 : cs.drawnTotalMs / static_cast<double>(cs.drawnSamples);
+                    DSH_INFO("playout: peer %u -- delay target %llu ms, drawn %.0f ms behind the newest "
+                             "sample (min %.0f, avg %.0f, max %.0f), buffer depth %.0f ms, %zu sample(s) "
+                             "held; frames %llu (%llu interpolated, %llu FROZEN, %llu with no data, %llu "
+                             "stale); holds %llu in %llu episode(s): %llu stutter(s) raised the delay and "
+                             "%llu pause(s) did not; delay lowered %llu, rebases %llu, anchor step(s) %llu, "
+                             "anchor jump(s) %llu; %llu sample(s) pushed, %llu too old, %llu overflow, "
+                             "%llu duplicate",
+                             static_cast<unsigned>(slot->peer.value),
+                             static_cast<unsigned long long>(slot->clock.delayMs()),
+                             cs.drawnNowMs, cs.drawnMinMs, drawnAverage, cs.drawnMaxMs, cs.depthNowMs,
+                             slot->interp.buffered(), static_cast<unsigned long long>(cs.frames),
+                             static_cast<unsigned long long>(is.interpolatedFrames),
+                             static_cast<unsigned long long>(is.frozenFrames),
+                             static_cast<unsigned long long>(is.noDataFrames),
+                             static_cast<unsigned long long>(is.staleFrames),
+                             static_cast<unsigned long long>(cs.holds),
+                             static_cast<unsigned long long>(cs.holdEpisodes),
+                             static_cast<unsigned long long>(cs.stutters),
+                             static_cast<unsigned long long>(cs.pauses),
+                             static_cast<unsigned long long>(cs.decays),
+                             static_cast<unsigned long long>(cs.rebases),
+                             static_cast<unsigned long long>(cs.anchorSteps),
+                             static_cast<unsigned long long>(cs.anchorJumps),
+                             static_cast<unsigned long long>(is.pushed),
+                             static_cast<unsigned long long>(is.discardedTooOld),
+                             static_cast<unsigned long long>(is.discardedOverflow),
+                             static_cast<unsigned long long>(is.replacedDuplicate));
+
+                    slot->clock.reset_window();
+                    slot->interp.reset_window();
                 }
+                DSH_INFO("playout: %llu frame(s) applied in the last 10 s (%llu dropped by the game thread), "
+                         "%zu sample(s) buffered across %zu puppet(s)",
+                         static_cast<unsigned long long>(interpApplied),
+                         static_cast<unsigned long long>(interpDropped), interpBuffered, puppetCount);
+                interpApplied = 0;
+                interpDropped = 0;
 
                 {
                     const dsh::game::ActionEdgeStats edges = dsh::game::action_edge_stats();
@@ -4158,13 +3271,35 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
             }
         }
 
-        if (!puppetActors.empty()) {
-            std::string puppetWhy;
-            if (!dsh::reflect::object_is_still_registered(puppetActors.front(), puppetWhy)) {
+        {
+            std::vector<std::size_t> deadDollSlots;
+            std::string firstDeadWhy;
+            std::size_t liveDolls = 0;
+            for (std::size_t liveIndex = 0; liveIndex < dolls.slots().size(); ++liveIndex) {
+                const auto& liveSlot = dolls.slots()[liveIndex];
+                if (!liveSlot || liveSlot->actors.empty()) continue;
+                std::string puppetWhy;
+                if (dsh::reflect::object_is_still_registered(liveSlot->actors.front(), puppetWhy)) {
+                    ++liveDolls;
+                    continue;
+                }
+                if (deadDollSlots.empty()) firstDeadWhy = puppetWhy;
+                deadDollSlots.push_back(liveIndex);
+            }
+            if (!deadDollSlots.empty() && liveDolls == 0) {
                 DSH_WARN("puppetsession: the puppet is no longer a live object (%s) -- this session is "
-                         "ending instead of writing poses into it", puppetWhy.c_str());
-                r.detail = "the puppet was removed from the world (" + puppetWhy + ")";
+                         "ending instead of writing poses into it", firstDeadWhy.c_str());
+                r.detail = "the puppet was removed from the world (" + firstDeadWhy + ")";
                 break;
+            }
+            for (const std::size_t deadIndex : deadDollSlots) {
+                const std::uint8_t deadPeer = dolls.slots()[deadIndex]->peer.value;
+                DSH_WARN("puppetsession: peer %u's doll is no longer a live object -- that doll is being "
+                         "DROPPED now, not written into and not called on. The other doll(s) carry the "
+                         "session; a freed actor pointer has no pose to hold and no function to run, so "
+                         "the only safe thing to do with it is to stop touching it",
+                         static_cast<unsigned>(deadPeer));
+                drop_doll_at(dolls, deadIndex, puppetActors, "the doll is no longer a live object");
             }
         }
         const std::uintptr_t worldNow = dsh::reflect::live_world_address();
@@ -4297,6 +3432,28 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                 DSH_WARN("puppetsession: the target model did not run on the game thread this second");
             }
         }
+        if (!asHost && !missionListArrived && GetTickCount64() >= nextMissionListAsk) {
+            std::uint32_t asked = 0;
+            for (const auto& peer : session.peers()) {
+                if (peer.state != dsh::net::PeerState::connected) continue;
+                session.send_mission_list_request_to(peer.id, missionListSequence++);
+                ++asked;
+            }
+            if (asked != 0) {
+                ++missionListRequestAttempts;
+                nextMissionListAsk = GetTickCount64() + 2000;
+                missionListAsked = true;
+                DSH_INFO("puppetsession[client]: asked the host for its boss records -- attempt %u of 3 "
+                         "(a request, not a broadcast; it stops when the answer arrives)",
+                         missionListRequestAttempts);
+                if (missionListRequestAttempts >= 3) {
+                    missionListArrived = true;
+                    DSH_WARN("puppetsession[client]: sent 3 mission-list requests and the host never "
+                             "answered -- nothing more will be asked this session. The exchange is "
+                             "request-driven; reconnect to try again");
+                }
+            }
+        }
 
         if (!asHost && now >= nextHealthReportSend) {
             DSH_TIME_WALK("loop:health-report");
@@ -4311,23 +3468,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                 if (!payload.empty()) {
                     for (const auto& peer : session.peers()) {
                         if (peer.state != dsh::net::PeerState::connected) continue;
-
-                    if (!asHost && !missionListArrived && missionListRequestAttempts < 3 &&
-                        GetTickCount64() >= nextMissionListAsk) {
-                        ++missionListRequestAttempts;
-                        session.send_mission_list_request_to(peer.id, missionListSequence++);
-                        nextMissionListAsk = GetTickCount64() + 2000;
-                        missionListAsked = true;
-                        DSH_INFO("puppetsession[client]: asked the host for its boss records -- attempt %u of "
-                                 "3 (a request, not a broadcast; it stops when the answer arrives)",
-                                 missionListRequestAttempts);
-                    } else if (!asHost && !missionListArrived && missionListRequestAttempts >= 3) {
-                        missionListRequestAttempts = 3;
-                        missionListArrived = true;
-                        DSH_WARN("puppetsession[client]: sent 3 mission-list requests and the host never "
-                                 "answered -- nothing more will be asked this session. The exchange is "
-                                 "request-driven; reconnect to try again");
-                    }
                         session.send_health_report_to(peer.id, healthReportSequence, payload);
                         ++healthReportsSent;
                     }
@@ -4349,7 +3489,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
         if (asHost && now >= nextHealthBroadcastFull) {
             nextHealthBroadcastFull = now + kHealthBroadcastFullMs;
             healthBroadcastForceAll = true;
-            ++healthBroadcastFulls;
         }
         if (asHost && now >= nextHealthBroadcast) {
             DSH_TIME_WALK("loop:health-broadcast");
@@ -4628,8 +3767,10 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     ++peersSent;
                     ++stateDatagrams;
                     ++stanceDatagrams;
-
-                    if (wire.velocity[0] != 0.0f || wire.velocity[1] != 0.0f || wire.velocity[2] != 0.0f) {
+                }
+                if (peersSent != 0) {
+                    if (wire.velocity[0] != 0.0f || wire.velocity[1] != 0.0f ||
+                        wire.velocity[2] != 0.0f) {
                         ++velocityDatagramsNonZero;
                         ++velocityDatagramsNonZeroThisWindow;
                     }
@@ -4695,166 +3836,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                 }
             }
 
-            {
-                const std::uintptr_t watchMachine = local_pawn_machine(localPawnMachine, localPawnRefusal);
-                if (watchMachine >= 0x10000 && thrusterModuleClass != 0) {
-                    const dsh::game::ModuleComponentReport* walk = cached_module_walk(kWalkLabelMine);
-                    if (walk != nullptr && walk->machine == watchMachine && walk->module >= 0x10000) {
-
-                        dsh::game::refresh_module_component_state(
-                            module_walk_cache(kWalkLabelMine).report, thrusterModuleClass,
-                            &dsh::reflect::read_process_bytes, &dsh::game::actor_class_chain_reaches);
-                        const dsh::game::ModuleComponentReport& fresh =
-                            module_walk_cache(kWalkLabelMine).report;
-
-                        dsh::game::WatchModuleKey key;
-                        key.module = fresh.module;
-                        key.componentCount = static_cast<int>(fresh.components.size());
-                        key.firstComponent =
-                            fresh.components.empty() ? 0 : fresh.components.front().address;
-                        key.usable = fresh.moduleUsable;
-                        for (const auto& component : fresh.components) {
-                            key.componentNames.push_back(component.objectName.empty()
-                                                            ? component.className
-                                                            : component.objectName);
-                        }
-
-                        const bool firstWalk = !watchStarted;
-                        if (!watchStarted || key != watchModuleKey) {
-                            if (!watchStarted) {
-                                watchStarted = true;
-                                watchBeginMillis = now;
-                                watchBeginDatagram = stateDatagrams;
-                            }
-                            const int rowsBuilt =
-                                dsh::game::watch_begin(watch, watchMachine, movementStateClass,
-                                                       derivedMovementClass, key,
-                                                       &dsh::reflect::read_process_bytes,
-                                                       &dsh::game::actor_class_chain_reaches,
-                                                       &dsh::game::movement_component_address);
-                            watchModuleKey = key;
-
-                            DSH_INFO("%s:watch: the differential watch is running -- %d "
-                                     "row(s) over this side's own machine 0x%llX, swept once per datagram "
-                                     "on the send path starting at datagram %llu, %llu ms into the run%s",
-                                     rolePrefix, rowsBuilt,
-                                     static_cast<unsigned long long>(watchMachine),
-                                     static_cast<unsigned long long>(stateDatagrams),
-                                     static_cast<unsigned long long>(now - runStart),
-                                     firstWalk ? "" : " (rebuilt: the machine, the module or the "
-                                                      "component list changed)");
-
-                            for (const std::string& tableLine :
-                                 dsh::game::watch_table_lines(watch)) {
-                                DSH_INFO("%s:%s", rolePrefix, tableLine.c_str());
-                            }
-                        }
-
-                        dsh::game::WatchModuleSample sample;
-                        sample.module = fresh.module;
-                        sample.usable = fresh.moduleUsable;
-                        sample.purgedRead = fresh.purgedRead;
-                        sample.purged = fresh.purged ? 1 : 0;
-                        sample.levelRead = fresh.levelRead;
-                        sample.level = fresh.level;
-                        sample.statusRead = fresh.statusRead;
-                        if (fresh.statusRead) std::memcpy(sample.status, fresh.status, kWatchStatusBytes);
-                        for (const auto& component : fresh.components) {
-                            dsh::game::WatchModuleSample::Component out;
-                            out.address = component.address;
-                            out.name = component.objectName.empty() ? component.className
-                                                                    : component.objectName;
-                            out.activationRead = component.activationRead;
-                            out.autoActivate = component.autoActivate ? 1 : 0;
-                            out.isActive = component.isActive ? 1 : 0;
-                            out.niagara = component.niagara;
-                            out.assetRead = component.assetRead;
-                            out.asset = component.asset;
-                            out.niagaraFlagsRead = component.niagaraFlagsRead;
-                            out.niagaraFlags = static_cast<std::uint8_t>(
-                                (component.autoDestroy ? 0x01u : 0x00u) |
-                                (component.renderingEnabled ? 0x02u : 0x00u));
-                            sample.components.push_back(std::move(out));
-                        }
-
-                        watchTrace.clear();
-                        const std::size_t moves =
-                            dsh::game::watch_step(watch, sample, stateDatagrams, now - runStart, watchTrace);
-
-                        (void)moves;
-                        for (const dsh::game::WatchChange& change : watchTrace) {
-                            DSH_INFO("%s:%s", rolePrefix,
-                                     dsh::game::watch_change_line(change).c_str());
-                        }
-
-                        {
-                            constexpr std::uintptr_t kBlindBegin = 0x04C0;
-                            constexpr std::uintptr_t kBlindEnd   = 0x1260;
-                            constexpr std::size_t    kBlindChunk = 256;
-                            constexpr std::size_t    kBlindSpan  = kBlindEnd - kBlindBegin;
-                            constexpr int            kBlindMovesShown = 400;
-                            static std::uint8_t   blindPrev[kBlindSpan] = {};
-                            static std::uint8_t   blindNow[kBlindChunk]  = {};
-                            static std::uintptr_t blindCursor = 0;
-                            static std::uint64_t  blindSweeps = 0;
-                            static int            blindMoves  = 0;
-                            static bool           blindMovesCapped = false;
-
-                            const std::uintptr_t blindBase = watchMachine + kBlindBegin + blindCursor;
-                            if (dsh::reflect::read_process_bytes(blindBase, blindNow, kBlindChunk)) {
-
-                                if (blindSweeps >= kBlindSpan / kBlindChunk) {
-                                    for (std::size_t w = 0; w + 4 <= kBlindChunk; w += 4) {
-                                        std::uint32_t was = 0;
-                                        std::uint32_t is  = 0;
-                                        std::memcpy(&was, blindPrev + blindCursor + w, sizeof(was));
-                                        std::memcpy(&is,  blindNow  + w, sizeof(is));
-                                        if (was == is) continue;
-                                        ++blindMoves;
-                                        if (blindMoves > kBlindMovesShown) {
-                                            blindMovesCapped = true;
-                                            continue;
-                                        }
-                                        float wasF = 0.0f;
-                                        float isF  = 0.0f;
-                                        std::memcpy(&wasF, &was, sizeof(wasF));
-                                        std::memcpy(&isF,  &is,  sizeof(isF));
-                                        DSH_INFO("%s:BLIND MOVE: %04llX "
-                                                 "word 0x%08X -> 0x%08X (float %.4f -> %.4f) "
-                                                 "at datagram %llu (+%llu ms)", rolePrefix,
-                                                 static_cast<unsigned long long>(
-                                                     kBlindBegin + blindCursor + w),
-                                                 static_cast<unsigned>(was),
-                                                 static_cast<unsigned>(is),
-                                                 static_cast<double>(wasF), static_cast<double>(isF),
-                                                 static_cast<unsigned long long>(stateDatagrams),
-                                                 static_cast<unsigned long long>(now - runStart));
-                                    }
-                                }
-                                std::memcpy(blindPrev + blindCursor, blindNow, kBlindChunk);
-                                ++blindSweeps;
-                                blindCursor += kBlindChunk;
-                                if (blindCursor + kBlindChunk > kBlindSpan) blindCursor = 0;
-                            }
-
-                            if (blindSweeps != 0 && (blindSweeps % (kBlindSpan / kBlindChunk)) == 0) {
-                                DSH_INFO("%s:blind scan: %llu chunk(s) swept over "
-                                         "%04llX..%04llX (%llu byte(s) each, cursor now %04llX), "
-                                         "%d moved word(s)%s", rolePrefix,
-                                         static_cast<unsigned long long>(blindSweeps),
-                                         static_cast<unsigned long long>(kBlindBegin),
-                                         static_cast<unsigned long long>(kBlindEnd),
-                                         static_cast<unsigned long long>(kBlindChunk),
-                                         static_cast<unsigned long long>(kBlindBegin + blindCursor),
-                                         blindMoves,
-                                         blindMovesCapped
-                                             ? " -- MORE THAN THE CAP, so later ones were not printed"
-                                             : "");
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         if (++movementTicksSinceSample >= kMovementTicksPerSample) {
@@ -4896,6 +3877,17 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                 DSH_TIME_WALK("loop:recv:poll");
                 inbox.clear();
                 transport->poll(inbox);
+            }
+            if (!deferredAmmo.empty()) {
+                const std::uint64_t ammoNow = steady_ms();
+                for (auto it = deferredAmmo.begin(); it != deferredAmmo.end();) {
+                    if (ammoNow < it->dueAtMs) {
+                        ++it;
+                        continue;
+                    }
+                    inbox.push_back(std::move(it->datagram));
+                    it = deferredAmmo.erase(it);
+                }
             }
             g_recvRead += inbox.size();
             for (const auto& d : inbox) {
@@ -5113,7 +4105,18 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
 
                     ++shotEventsReceived;
 
-                    if (!source->actors.empty()) {
+                    if (source->actors.empty()) {
+                        ++actionRefused;
+                        if (actionNoteCount++ < 8) {
+                            DSH_WARN("puppetsession: a %s-weapon shot arrived from peer %u, but this side "
+                                     "holds NO DOLL for it -- there is nothing to fire from, so nothing "
+                                     "was replayed",
+                                     shotSlot == 0 ? "front" : (shotSlot == 1 ? "left" : "right"),
+                                     static_cast<unsigned>(source->peer.value));
+                        }
+                        continue;
+                    }
+                    {
                         const std::uintptr_t machine = source->actors.front();
 
                         const std::uintptr_t moduleOffset =
@@ -5210,6 +4213,53 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                  decodeNote.c_str());
                     }
                     continue;
+                }
+
+                std::uint64_t ammoFireStamp = 0;
+                {
+                    const std::span<const std::uint8_t> ammoBody =
+                        std::span<const std::uint8_t>(d.payload).subspan(reader.cursor());
+                    if (ammoBody.size() >= 11) {
+                        std::memcpy(&ammoFireStamp, ammoBody.data() + 3, sizeof(ammoFireStamp));
+                    }
+                }
+                {
+                    const std::uint64_t ammoNow = steady_ms();
+                    const dsh::sync::PlayoutClock::Frame ammoFrame = source->clock.frame(ammoNow);
+                    const bool holdable = ammoFrame.have && ammoFrame.renderMs != 0 &&
+                                          ammoFireStamp > ammoFrame.renderMs;
+                    if (holdable && deferredAmmo.size() < 64) {
+                        ++ammoDeferred;
+                        if (ammoDeferred <= 3) {
+                            DSH_INFO("ammo: HOLDING a projectile until its fire tick -- stamp %llu, render "
+                                     "%llu, kept for %llu ms",
+                                     static_cast<unsigned long long>(ammoFireStamp),
+                                     static_cast<unsigned long long>(ammoFrame.renderMs),
+                                     static_cast<unsigned long long>(request.fireStamp - ammoFrame.renderMs));
+                        }
+                        deferredAmmo.push_back(
+                            DeferredAmmo{d, ammoNow + (ammoFireStamp - ammoFrame.renderMs)});
+                        continue;
+                    }
+                    if (ammoHoldNotes++ < 6) {
+                        if (!holdable && deferredAmmo.size() >= 64) {
+                            ++ammoDeferredDropped;
+                            DSH_WARN("puppetsession: the projectile hold queue is FULL -- this one (stamp "
+                                     "%llu) was dropped rather than fired early",
+                                     static_cast<unsigned long long>(request.fireStamp));
+                        } else if (ammoFrame.have && ammoFrame.renderMs != 0) {
+                            DSH_INFO("ammo: fired at once -- the fire tick %llu is not ahead of the render "
+                                     "tick %llu, so there is nothing to wait for",
+                                     static_cast<unsigned long long>(request.fireStamp),
+                                     static_cast<unsigned long long>(ammoFrame.renderMs));
+                        } else {
+                            DSH_INFO("ammo: fired at once -- this doll has no playout frame yet (have=%s, "
+                                     "render=%llu, fire tick %llu), so the hold cannot be measured",
+                                     ammoFrame.have ? "yes" : "no",
+                                     static_cast<unsigned long long>(ammoFrame.renderMs),
+                                     static_cast<unsigned long long>(request.fireStamp));
+                        }
+                    }
                 }
 
                 if (source->actors.empty()) {
@@ -5340,18 +4390,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
 
                         g_ammoCreated.fetch_add(1, std::memory_order_relaxed);
 
-                        {
-                            const int index = g_ammoCreatedPublished.load(std::memory_order_relaxed);
-                            if (index < kAmmoProbeSlots) {
-                                AmmoCreatedSlot& slot = g_ammoCreatedSlot[index];
-                                slot.actor = actor;
-                                slot.ms = GetTickCount64();
-                                slot.locationCm[0] = placement.locationCm[0];
-                                slot.locationCm[1] = placement.locationCm[1];
-                                slot.locationCm[2] = placement.locationCm[2];
-                                g_ammoCreatedPublished.store(index + 1, std::memory_order_release);
-                            }
-                        }
                         if (g_ammoSpawnLines.fetch_add(1, std::memory_order_relaxed) < 12) {
                             DSH_INFO("ammo: %s", spawnNote.c_str());
                         }
@@ -5626,14 +4664,14 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     }
                 } else {
                     ++healthReportsReceived;
-                    healthEntriesAppliedOnHost += applied.applied;
                     if (applied.applied != 0 || healthReportsReceived <= 5) {
                         for (const std::string& line : applied.report_lines()) {
                             DSH_INFO("puppetsession: %s", line.c_str());
                         }
                     }
                 }
-            }            if (!asHost && hdr.type == dsh::net::MessageType::healthBroadcast) {
+            }
+            if (!asHost && hdr.type == dsh::net::MessageType::healthBroadcast) {
                 DSH_TIME_WALK("recv:healthBroadcast");
                 dsh::game::HealthApplyResult applied;
                 if (!dsh::game::client_apply_health_broadcast(
@@ -5646,9 +4684,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     }
                 } else {
                     ++healthBroadcastsReceived;
-                    healthEntriesApplied += applied.written;
                     healthEntriesFailedToWrite += applied.failed;
-                    healthEntriesNotInMyLevels += applied.nameNotFound;
                     if (applied.written != 0 || applied.failed != 0 || healthBroadcastsReceived <= 5) {
                         for (const std::string& line : applied.report_lines()) {
                             DSH_INFO("puppetsession: %s", line.c_str());
@@ -5763,7 +4799,8 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                         const float jumpM = std::sqrt(jumpX * jumpX + jumpY * jumpY + jumpZ * jumpZ);
                         if (jumpM > 20.0f) {
                             source->interp.clear();
-                            ++source->teleportsSeen;
+                            source->clock.reset();
+                            doll_pending(source->peer).clear();
                             if (now - source->lastTeleportLogMs > 4000) {
                                 source->lastTeleportLogMs = now;
                                 DSH_INFO("puppetsession: peer %u's doll was TELEPORTED %.1f m in one sample "
@@ -5780,7 +4817,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     source->interp.push(sample);
                     source->interpHave = true;
 
-                    source->clock.note_arrival(sample.samplerTimeMs, steady_ms());
+                    source->clock.note_sample(sample.samplerTimeMs, steady_ms());
 
                     source->latestSampleM[0] = sample.x;
                     source->latestSampleM[1] = sample.y;
@@ -5835,13 +4872,296 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                 update->stanceClass = stanceClass;
                 update->actors = source->actors;
 
-                DSH_TIME_WALK("loop:apply");
+                update->stampMs = static_cast<std::uint64_t>(hdr.sequence) * kStateIntervalMs;
+                update->wire = wire;
+                {
+                    std::deque<std::shared_ptr<PositionUpdate>>& pending =
+                        doll_pending(source->peer);
+                    if (!pending.empty() && pending.back()->stampMs > update->stampMs) {
+                        pending.clear();
+                    }
+                    pending.push_back(update);
+                    while (pending.size() > kPendingStateSamples) pending.pop_front();
+                }
 
-                DollDiag& dg = doll_diag(source->peer);
+
+                continue;
+            }
+
+            if (hdr.type != dsh::net::MessageType::playerStateBatch) continue;
+            DSH_TIME_WALK("recv:manifest");
+            ++manifestDatagrams;
+
+            std::string note;
+            const std::span<const std::uint8_t> whole(d.payload);
+
+            if (asHost && !source->haveLoadout &&
+                source->manifestDatagrams.size() < dsh::game::kAppearanceMaxChunks) {
+                bool stored = false;
+                for (const auto& kept : source->manifestDatagrams) {
+                    if (kept.size() == d.payload.size() &&
+                        std::equal(kept.begin(), kept.end(), d.payload.begin())) {
+                        stored = true;
+                        break;
+                    }
+                }
+                if (!stored) {
+                    source->manifestDatagrams.emplace_back(d.payload.begin(), d.payload.end());
+                }
+            }
+
+            if (!source->assembler.add_chunk(whole.subspan(reader.cursor()), note)) {
+                if (!note.empty()) DSH_WARN("puppetsession: %s", note.c_str());
+                continue;
+            }
+
+            if (asHost) {
+                const std::size_t accepted = source->assembler.chunksReceived();
+                if (source->manifestDatagrams.size() == accepted) {
+                    DSH_INFO("puppetsession: peer %u's manifest is complete and this host kept ALL %zu of "
+                             "the %zu datagram(s) its assembler accepted -- a player who joins later will be "
+                             "handed the whole manifest, not a prefix",
+                             static_cast<unsigned>(source->peer.value),
+                             source->manifestDatagrams.size(), accepted);
+                } else {
+                    DSH_WARN("puppetsession: peer %u's manifest is complete but this host kept only %zu of "
+                             "the %zu datagram(s) its assembler accepted -- a player who joins later would "
+                             "be handed a PREFIX and would never build this doll",
+                             static_cast<unsigned>(source->peer.value),
+                             source->manifestDatagrams.size(), accepted);
+                }
+            }
+
+            if (!source->ackScheduled && source->assembler.complete()) {
+                source->ackScheduled = true;
+                source->ackPending = 3;
+                nextManifestAckMs = now;
+            }
+            }
+        }
+
+        {
+            dsh::game::ActionEdge edge;
+
+            std::uint32_t drained = 0;
+            while (drained < 16 && dsh::game::take_action_edge(edge)) {
+                ++drained;
+
+                if (!asHost && edge.action == dsh::game::kShotActionBase) continue;
+
+                const std::uint8_t body[3] = {static_cast<std::uint8_t>(edge.action),
+                                              static_cast<std::uint8_t>(edge.pressed ? 1 : 0),
+                                              static_cast<std::uint8_t>(edge.module)};
+                for (const auto& peer : session.peers()) {
+                    if (peer.state != dsh::net::PeerState::connected) continue;
+                    session.send_action_to(peer.id, actionSequence++,
+                                           std::span<const std::uint8_t>(body, 3));
+                }
+                ++actionEdgesSent;
+            }
+        }
+
+        {
+            dsh::game::ItemUseSample use;
+            std::uint32_t drainedUses = 0;
+            while (drainedUses < 8 && dsh::game::take_item_use(use)) {
+                ++drainedUses;
+                const std::string classPath = dsh::reflect::object_path_name(use.itemClass);
+                std::string encodeNote;
+                const std::vector<std::uint8_t> payload = dsh::game::encode_item_use(classPath, encodeNote);
+                if (payload.empty()) {
+                    dsh::game::note_item_use_refused();
+                    if (itemNoteCount++ < 8) {
+                        DSH_WARN("puppetsession: a quick-slot use could NOT be encoded: %s", encodeNote.c_str());
+                    }
+                    continue;
+                }
+                for (const auto& peer : session.peers()) {
+                    if (peer.state != dsh::net::PeerState::connected) continue;
+                    session.send_item_use_to(peer.id, itemUseSequence++,
+                                             std::span<const std::uint8_t>(payload));
+                }
+                dsh::game::note_item_use_sent();
+                ++itemUsesSent;
+                if (itemNoteCount++ < 8) {
+
+                    const std::uint64_t sentAtMs = GetTickCount64();
+                    DSH_INFO("puppetsession: a quick-slot use was SENT -- '%s' (%zu byte(s)), %llu ms after the "
+                             "game reported the consumption", classPath.c_str(), payload.size(),
+                             static_cast<unsigned long long>(sentAtMs >= use.ms ? sentAtMs - use.ms : 0));
+                }
+            }
+        }
+
+        {
+            dsh::game::AmmoSpawnSample sample;
+            std::uint32_t drained = 0;
+            const bool anyPeerForAmmo = session.connected_count() > 0;
+            while (drained < 16 && dsh::game::take_ammo_spawn(sample)) {
+                ++drained;
+                if (!anyPeerForAmmo) continue;
+                const auto cachedPath = [&ammoPathCache](std::uintptr_t object) -> std::string {
+                    if (object < 0x10000) return {};
+                    const auto it = ammoPathCache.find(object);
+                    if (it != ammoPathCache.end()) return it->second;
+                    std::string path = dsh::reflect::object_path_name(object);
+                    if (ammoPathCache.size() < 256) ammoPathCache.emplace(object, path);
+                    return path;
+                };
+                dsh::reflect::AmmoSpawnRequest request;
+                request.classPath = cachedPath(sample.actorClass);
+                request.speedCurvePath = cachedPath(sample.speedCurve);
+                request.pointDamageCurvePath = cachedPath(sample.pointDamageCurve);
+                request.damageTypePath = cachedPath(sample.damageType);
+
+                {
+                    const dsh::game::AmmoPointerPath speedPath{sample.speedCurve,
+                                                               request.speedCurvePath};
+                    const dsh::game::AmmoPointerPath pointPath{sample.pointDamageCurve,
+                                                               request.pointDamageCurvePath};
+                    const dsh::game::AmmoPointerPath damagePath{sample.damageType,
+                                                                request.damageTypePath};
+                    const std::string unnamed =
+                        dsh::game::ammo_unnamed_pointer(speedPath, pointPath, damagePath);
+                    if (!unnamed.empty()) {
+                        dsh::game::note_ammo_refused();
+                        if (ammoUnnamedClasses.size() < 64 &&
+                            ammoUnnamedClasses.insert(request.classPath).second) {
+                            DSH_WARN("puppetsession: the projectile '%s' is NOT reproduced: %s. A null there "
+                                     "is the read at +0x10C that 688-1 died on, so this shot is refused "
+                                     "rather than sent with a pointer the far side cannot resolve (one line "
+                                     "per class)",
+                                     request.classPath.c_str(), unnamed.c_str());
+                        }
+                        continue;
+                    }
+                }
+
+                {
+                    dsh::reflect::ActorPlacement placement;
+                    std::string placementNote;
+                    if (dsh::reflect::read_actor_placement(sample.actor, placement, placementNote)) {
+                        std::memcpy(request.locationCm, placement.locationCm, sizeof(request.locationCm));
+                        request.rotation[0] = placement.pitch;
+                        request.rotation[1] = placement.yaw;
+                        request.rotation[2] = placement.roll;
+                    } else {
+                        dsh::game::note_ammo_refused();
+                        if (ammoNoteCount++ < 8) {
+                            DSH_WARN("puppetsession: the captured projectile's PLACEMENT could not be read "
+                                     "(%s), so nothing was sent for it -- a bullet at an invented position is "
+                                     "worse than a bullet that did not appear",
+                                     placementNote.c_str());
+                        }
+                        continue;
+                    }
+                }
+                std::memcpy(request.params, sample.params, sizeof(request.params));
+
+                {
+                    dsh::reflect::AmmoHomingTarget target;
+                    std::string targetNote;
+                    if (!dsh::reflect::read_ammo_homing_target(sample.actor, target, targetNote)) {
+                        dsh::game::note_ammo_refused();
+                        if (ammoNoteCount++ < 8) {
+                            DSH_WARN("puppetsession: the captured projectile's HOMING TARGET could not be read "
+                                     "(%s), so nothing was sent for it", targetNote.c_str());
+                        }
+                        continue;
+                    }
+                    if (target.component == 0) {
+                        request.targetKind = dsh::game::kAmmoTargetNone;
+                    } else if (pawn.valid && pawn.pawn >= 0x10000 && target.actor == pawn.pawn) {
+                        request.targetKind = dsh::game::kAmmoTargetOwnDoll;
+                        ++ammoHomingCaptured;
+                    } else {
+                        std::uint64_t controller = 0;
+                        std::string controllerClass;
+                        if (dsh::reflect::read_process_bytes(target.actor + dsh::game::kPawnControllerOffset,
+                                                             &controller, sizeof(controller)) &&
+                            controller >= 0x10000) {
+                            controllerClass = dsh::reflect::object_class_name(
+                                static_cast<std::uintptr_t>(controller));
+                        }
+                        const std::string npcWhy =
+                            dsh::reflect::npc_exclusion_reason(target.actorClass, controllerClass);
+                        if (!npcWhy.empty()) {
+                            request.targetKind = dsh::game::kAmmoTargetRefused;
+                            ++ammoHomingRefusedNpc;
+                            if (ammoHomingNpcLines++ < 4) {
+                                DSH_INFO("ammo: the projectile's target is an NPC ('%s'), so its homing is NOT "
+                                         "reproduced -- %s. An NPC is never named, never called and nothing "
+                                         "branches on it",
+                                         target.actorName.c_str(), npcWhy.c_str());
+                            }
+                        } else {
+                            request.targetKind = dsh::game::kAmmoTargetEnemy;
+                            request.targetName = target.actorName;
+                            ++ammoHomingCaptured;
+                        }
+                    }
+
+                    if (target.component != 0 && ammoHomingProbeLines < 4) {
+                        ++ammoHomingProbeLines;
+                        dsh::reflect::LockonTarget lockon;
+                        std::string lockonNote;
+                        const bool asked = dsh::reflect::read_lockon_target(target.actor, lockon, lockonNote);
+                        DSH_INFO("ammo: homing -- this projectile chases '%s' [%s] via component '%s', socket "
+                                 "'%s'; the target's own GetLockonTargetComponent says '%s' (%s), socket '%s'",
+                                 target.actorName.c_str(), target.actorClass.c_str(),
+                                 target.componentName.c_str(),
+                                 target.socketName.empty() ? "<none>" : target.socketName.c_str(),
+                                 asked ? (lockon.component == 0 ? "<null>" : lockon.componentName.c_str())
+                                       : "<not asked>",
+                                 asked ? (lockon.component == target.component ? "SAME as the missile's"
+                                                                              : "DIFFERS from the missile's")
+                                       : lockonNote.c_str(),
+                                 lockon.socketName.empty() ? "<none>" : lockon.socketName.c_str());
+                    }
+                }
+                request.fireStamp = steady_ms() - stateEpoch;
+                std::string encodeNote;
+                const std::vector<std::uint8_t> payload =
+                    dsh::game::encode_ammo_spawn(request, encodeNote);
+                if (payload.empty()) {
+                    dsh::game::note_ammo_refused();
+                    if (ammoNoteCount++ < 8) {
+                        DSH_WARN("puppetsession: a captured projectile was NOT SENT: %s",
+                                 encodeNote.c_str());
+                    }
+                    continue;
+                }
+
+                if (!firstAmmoLinePrinted) {
+                    firstAmmoLinePrinted = true;
+                    float speed = 0.0f, lifespan = 0.0f, operating = 0.0f, homing = 0.0f;
+                    std::memcpy(&operating, sample.params + 0x00, sizeof(operating));
+                    std::memcpy(&lifespan, sample.params + 0x04, sizeof(lifespan));
+                    std::memcpy(&speed, sample.params + 0x08, sizeof(speed));
+                    std::memcpy(&homing, sample.params + 0x9C, sizeof(homing));
+                    DSH_INFO("ammo: the FIRST projectile of this session is class '%s' -- operating %.1f, "
+                             "lifespan %.2f, speed %.1f, homing %.2f, payload %zu byte(s)",
+                             request.classPath.c_str(), static_cast<double>(operating),
+                             static_cast<double>(lifespan), static_cast<double>(speed),
+                             static_cast<double>(homing), payload.size());
+                }
+                for (const auto& peer : session.peers()) {
+                    if (peer.state != dsh::net::PeerState::connected) continue;
+                    session.send_ammo_spawn_to(peer.id, ammoSequence++, payload);
+                    ++ammoSent;
+                }
+            }
+        }
+
+        const auto apply_position_update = [&](dsh::game::PuppetDoll& doll,
+                                               const std::shared_ptr<PositionUpdate>& update) {
+                DSH_TIME_WALK("loop:state");
+
+                DollDiag& dg = doll_diag(doll.peer);
                 if (dsh::reflect::run_on_game_thread(
                         [update, &stanceApplied, &stanceChanged, &stanceFailed, &stanceNoteCount,
                          &stanceLastApplied, &velocityApplied, &velocityChanged, &velocityFailed,
-                         &velocityNoteCount, &velocityLastApplied, &hostModeAtLastApply = dg.peerModeAtLastApply,
+                         &velocityNoteCount, &velocityLastApplied,
                          &accelerationApplied, &accelerationChanged, &accelerationFailed,
                          &accelerationLastApplied, &accelerationNoteCount,
                          &velocityAppliedThisWindow = dg.velocityApplied,
@@ -5884,13 +5204,13 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                          &weaponNoteCount = dg.weaponNoteCount, &weaponLastNote = dg.weaponLastNote,
                          &sprintEffectHandle, &sprintEffectActor, &sprintEffectApplies,
                          &sprintEffectRefusals, &sprintEffectRemovals, &sprintEffectRemovalFailures,
-                         &sprintEffectRetryWarnings, &sprintEdgeForAnimation, &sprintDelegatesPrinted,
+                         &sprintEffectRetryWarnings, &sprintDelegatesPrinted,
                          &exclusiveStarted = dg.exclusiveStarted, &exclusiveEnded = dg.exclusiveEnded,
                          &exclusiveRefused = dg.exclusiveRefused, &exclusiveFailed = dg.exclusiveFailed,
                          &exclusiveNoteCount = dg.exclusiveNoteCount,
 
-                         &lastExclusiveTypes = source->lastExclusiveTypes,
-                         &lastExclusiveOwnerKind = source->lastExclusiveOwnerKind,
+                         &lastExclusiveTypes = doll.lastExclusiveTypes,
+                         &lastExclusiveOwnerKind = doll.lastExclusiveOwnerKind,
                          &exclusiveDelegatesPrinted, &localPawnMachine]() {
 
                             {
@@ -5972,7 +5292,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                     velocityLastApplied[0] = velocity.written[0];
                                     velocityLastApplied[1] = velocity.written[1];
                                     velocityLastApplied[2] = velocity.written[2];
-                                    hostModeAtLastApply = update->hostMovementMode;
                                 } else {
                                     ++velocityFailed;
                                     if (velocityNoteCount < 3) {
@@ -6233,7 +5552,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                                 }
                                             } else {
                                                 capture.note =
-                                                    "the byte at does not read back after the "
+                                                    "the byte does not read back after the "
                                                     "SetSprint call";
                                             }
                                         }
@@ -6312,7 +5631,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                                          removeNote.c_str());
                                             }
                                         }
-                                        sprintEdgeForAnimation = true;
                                     } else if (sprintEffectHandle != 0 && input.written.sprint == 0) {
                                         std::string removeNote;
                                         if (dsh::reflect::character_remove_sprint_effect(
@@ -6365,7 +5683,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                     const dsh::game::EnergyTimerApplyResult energy =
                                         dsh::game::puppet_energy_timers_apply(actor, update->stanceClass,
                                                                              update->energyTimers);
-                                    update->appliedEnergyTimers = energy;
                                     if (energy.applied) {
                                         ++energyApplied;
                                         if (energy.changed) {
@@ -6399,7 +5716,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                     const dsh::game::FrontWeaponApplyResult weapon =
                                         dsh::game::puppet_front_weapon_apply(actor, update->weaponClass,
                                                                             update->frontWeaponIndex);
-                                    update->appliedFrontWeapon = weapon;
                                     if (weapon.beforeRead) weaponLastApplied = weapon;
                                     if (weapon.stated) ++weaponStated;
                                     if (weapon.called) ++weaponCalls;
@@ -6442,11 +5758,11 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                    std::to_string(update->appliedVelocity[2]) + ")")
                                 : std::string("NOT applied");
                         const std::string hostVelocityText =
-                            "(" + std::to_string(wire.velocity[0]) + ", " +
-                            std::to_string(wire.velocity[1]) + ", " +
-                            std::to_string(wire.velocity[2]) + ")";
+                            "(" + std::to_string(update->wire.velocity[0]) + ", " +
+                            std::to_string(update->wire.velocity[1]) + ", " +
+                            std::to_string(update->wire.velocity[2]) + ")";
 
-                        const dsh::game::MachineMovementState& posedProbe = doll_diag(source->peer).probe;
+                        const dsh::game::MachineMovementState& posedProbe = doll_diag(doll.peer).probe;
                         const char* const puppetModeName =
                             posedProbe.readable
                                 ? dsh::game::movement_mode_name(posedProbe.movementMode)
@@ -6485,17 +5801,17 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                  "velocityApplied=%s hostVelocity=%s hostMovementMode=%s(%u) "
                                  "appliedAtMovementMode=%s(%u) %s; hostModeAsked=%s(%u) "
                                  "hostModeWriteNote=%s",
-                                 static_cast<unsigned>(source->peer.value),
-                                 posM[0], posM[1], posM[2], yawRad * kRadToDeg, pitchRad * kRadToDeg,
-                                 static_cast<unsigned>(wire.stance.currentStance),
-                                 dsh::game::stance_name(wire.stance.currentStance), puppetModeName,
+                                 static_cast<unsigned>(doll.peer.value),
+                                 update->wire.posM[0], update->wire.posM[1], update->wire.posM[2], update->wire.yawRad * kRadToDeg, update->wire.pitchRad * kRadToDeg,
+                                 static_cast<unsigned>(update->wire.stance.currentStance),
+                                 dsh::game::stance_name(update->wire.stance.currentStance), puppetModeName,
                                  puppetModeNumber,
                                  posedProbe.readable
                                      ? static_cast<double>(posedProbe.gravityScale)
                                      : 0.0,
                                  appliedVelocityText.c_str(), hostVelocityText.c_str(),
-                                 dsh::game::movement_mode_name(wire.movementMode),
-                                 static_cast<unsigned>(wire.movementMode), puppetModeName,
+                                 dsh::game::movement_mode_name(update->wire.movementMode),
+                                 static_cast<unsigned>(update->wire.movementMode), puppetModeName,
                                  puppetModeNumber, firstDerivedText.c_str(),
                                  dsh::game::movement_mode_name(
                                      update->appliedVelocityResult.modeAsked),
@@ -6519,7 +5835,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                             sprint_call_line(update->sprintResult, sprintCalls);
                         DSH_INFO("puppetsession: the movement input on the host's first position update "
                                  "-- host sent %s; puppet flags %s; puppet recentInput %s; %s",
-                                 dsh::game::movement_input_line(wire.movementInput).c_str(),
+                                 dsh::game::movement_input_line(update->wire.movementInput).c_str(),
                                  appliedFlagsText.c_str(), appliedVectorText.c_str(),
                                  firstSprintText.c_str());
                     }
@@ -6540,322 +5856,31 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                   dsh::reflect::game_thread_report().c_str());
                     }
                 }
-
-                continue;
-            }
-
-            if (hdr.type != dsh::net::MessageType::playerStateBatch) continue;
-            DSH_TIME_WALK("recv:manifest");
-            ++manifestDatagrams;
-
-            std::string note;
-            const std::span<const std::uint8_t> whole(d.payload);
-
-            if (asHost && !source->haveLoadout &&
-                source->manifestDatagrams.size() < dsh::game::kAppearanceMaxChunks) {
-                bool stored = false;
-                for (const auto& kept : source->manifestDatagrams) {
-                    if (kept.size() == d.payload.size() &&
-                        std::equal(kept.begin(), kept.end(), d.payload.begin())) {
-                        stored = true;
-                        break;
-                    }
-                }
-                if (!stored) {
-                    source->manifestDatagrams.emplace_back(d.payload.begin(), d.payload.end());
-                }
-            }
-
-            if (!source->assembler.add_chunk(whole.subspan(reader.cursor()), note)) {
-                if (!note.empty()) DSH_WARN("puppetsession: %s", note.c_str());
-                continue;
-            }
-
-            if (asHost) {
-                const std::size_t accepted = source->assembler.chunksReceived();
-                if (source->manifestDatagrams.size() == accepted) {
-                    DSH_INFO("puppetsession: peer %u's manifest is complete and this host kept ALL %zu of "
-                             "the %zu datagram(s) its assembler accepted -- a player who joins later will be "
-                             "handed the whole manifest, not a prefix",
-                             static_cast<unsigned>(source->peer.value),
-                             source->manifestDatagrams.size(), accepted);
-                } else {
-                    DSH_WARN("puppetsession: peer %u's manifest is complete but this host kept only %zu of "
-                             "the %zu datagram(s) its assembler accepted -- a player who joins later would "
-                             "be handed a PREFIX and would never build this doll",
-                             static_cast<unsigned>(source->peer.value),
-                             source->manifestDatagrams.size(), accepted);
-                }
-            }
-
-            if (!source->ackScheduled && source->assembler.complete()) {
-                source->ackScheduled = true;
-                source->ackPending = 3;
-                nextManifestAckMs = now;
-            }
-            }
-        }
-
-        {
-            dsh::game::ActionEdge edge;
-
-            std::uint32_t drained = 0;
-            while (drained < 16 && dsh::game::take_action_edge(edge)) {
-                ++drained;
-
-                if (!asHost && edge.action == dsh::game::kShotActionBase) continue;
-
-                const std::uint8_t body[3] = {static_cast<std::uint8_t>(edge.action),
-                                              static_cast<std::uint8_t>(edge.pressed ? 1 : 0),
-                                              static_cast<std::uint8_t>(edge.module)};
-                for (const auto& peer : session.peers()) {
-                    if (peer.state != dsh::net::PeerState::connected) continue;
-                    session.send_action_to(peer.id, actionSequence++,
-                                           std::span<const std::uint8_t>(body, 3));
-                }
-                ++actionEdgesSent;
-            }
-        }
-
-        {
-            dsh::game::ItemUseSample use;
-            std::uint32_t drainedUses = 0;
-            while (drainedUses < 8 && dsh::game::take_item_use(use)) {
-                ++drainedUses;
-                const std::string classPath = dsh::reflect::object_path_name(use.itemClass);
-                std::string encodeNote;
-                const std::vector<std::uint8_t> payload = dsh::game::encode_item_use(classPath, encodeNote);
-                if (payload.empty()) {
-                    dsh::game::note_item_use_refused();
-                    if (itemNoteCount++ < 8) {
-                        DSH_WARN("puppetsession: a quick-slot use could NOT be encoded: %s", encodeNote.c_str());
-                    }
-                    continue;
-                }
-                for (const auto& peer : session.peers()) {
-                    if (peer.state != dsh::net::PeerState::connected) continue;
-                    session.send_item_use_to(peer.id, itemUseSequence++,
-                                             std::span<const std::uint8_t>(payload));
-                }
-                dsh::game::note_item_use_sent();
-                ++itemUsesSent;
-                if (itemNoteCount++ < 8) {
-
-                    const std::uint64_t sentAtMs = GetTickCount64();
-                    DSH_INFO("puppetsession: a quick-slot use was SENT -- '%s' (%zu byte(s)), %llu ms after the "
-                             "game reported the consumption", classPath.c_str(), payload.size(),
-                             static_cast<unsigned long long>(sentAtMs >= use.ms ? sentAtMs - use.ms : 0));
-                }
-            }
-        }
-
-        {
-            dsh::game::AmmoSpawnSample sample;
-            std::uint32_t drained = 0;
-            while (drained < 16 && dsh::game::take_ammo_spawn(sample)) {
-                ++drained;
-                const auto cachedPath = [&ammoPathCache](std::uintptr_t object) -> std::string {
-                    if (object < 0x10000) return {};
-                    const auto it = ammoPathCache.find(object);
-                    if (it != ammoPathCache.end()) return it->second;
-                    std::string path = dsh::reflect::object_path_name(object);
-                    if (ammoPathCache.size() < 256) ammoPathCache.emplace(object, path);
-                    return path;
-                };
-                dsh::reflect::AmmoSpawnRequest request;
-                request.classPath = cachedPath(sample.actorClass);
-                request.speedCurvePath = cachedPath(sample.speedCurve);
-                request.pointDamageCurvePath = cachedPath(sample.pointDamageCurve);
-                request.damageTypePath = cachedPath(sample.damageType);
-
-                {
-                    dsh::reflect::ActorPlacement placement;
-                    std::string placementNote;
-                    if (dsh::reflect::read_actor_placement(sample.actor, placement, placementNote)) {
-                        std::memcpy(request.locationCm, placement.locationCm, sizeof(request.locationCm));
-                        request.rotation[0] = placement.pitch;
-                        request.rotation[1] = placement.yaw;
-                        request.rotation[2] = placement.roll;
-                    } else {
-                        dsh::game::note_ammo_refused();
-                        if (ammoNoteCount++ < 8) {
-                            DSH_WARN("puppetsession: the captured projectile's PLACEMENT could not be read "
-                                     "(%s), so nothing was sent for it -- a bullet at an invented position is "
-                                     "worse than a bullet that did not appear",
-                                     placementNote.c_str());
-                        }
-                        continue;
-                    }
-                }
-                std::memcpy(request.params, sample.params, sizeof(request.params));
-
-                {
-                    dsh::reflect::AmmoHomingTarget target;
-                    std::string targetNote;
-                    if (!dsh::reflect::read_ammo_homing_target(sample.actor, target, targetNote)) {
-                        dsh::game::note_ammo_refused();
-                        if (ammoNoteCount++ < 8) {
-                            DSH_WARN("puppetsession: the captured projectile's HOMING TARGET could not be read "
-                                     "(%s), so nothing was sent for it", targetNote.c_str());
-                        }
-                        continue;
-                    }
-                    if (target.component == 0) {
-                        request.targetKind = dsh::game::kAmmoTargetNone;
-                    } else if (pawn.valid && pawn.pawn >= 0x10000 && target.actor == pawn.pawn) {
-                        request.targetKind = dsh::game::kAmmoTargetOwnDoll;
-                        ++ammoHomingCaptured;
-                    } else {
-                        std::uint64_t controller = 0;
-                        std::string controllerClass;
-                        if (dsh::reflect::read_process_bytes(target.actor + dsh::game::kPawnControllerOffset,
-                                                             &controller, sizeof(controller)) &&
-                            controller >= 0x10000) {
-                            controllerClass = dsh::reflect::object_class_name(
-                                static_cast<std::uintptr_t>(controller));
-                        }
-                        const std::string npcWhy =
-                            dsh::reflect::npc_exclusion_reason(target.actorClass, controllerClass);
-                        if (!npcWhy.empty()) {
-                            request.targetKind = dsh::game::kAmmoTargetRefused;
-                            ++ammoHomingRefusedNpc;
-                            if (ammoHomingNpcLines++ < 4) {
-                                DSH_INFO("ammo: the projectile's target is an NPC ('%s'), so its homing is NOT "
-                                         "reproduced -- %s. An NPC is never named, never called and nothing "
-                                         "branches on it",
-                                         target.actorName.c_str(), npcWhy.c_str());
-                            }
-                        } else {
-                            request.targetKind = dsh::game::kAmmoTargetEnemy;
-                            request.targetName = target.actorName;
-                            ++ammoHomingCaptured;
-                        }
-                    }
-
-                    if (target.component != 0 && ammoHomingProbeLines < 4) {
-                        ++ammoHomingProbeLines;
-                        dsh::reflect::LockonTarget lockon;
-                        std::string lockonNote;
-                        const bool asked = dsh::reflect::read_lockon_target(target.actor, lockon, lockonNote);
-                        DSH_INFO("ammo: homing -- this projectile chases '%s' [%s] via component '%s', socket "
-                                 "'%s'; the target's own GetLockonTargetComponent says '%s' (%s), socket '%s'",
-                                 target.actorName.c_str(), target.actorClass.c_str(),
-                                 target.componentName.c_str(),
-                                 target.socketName.empty() ? "<none>" : target.socketName.c_str(),
-                                 asked ? (lockon.component == 0 ? "<null>" : lockon.componentName.c_str())
-                                       : "<not asked>",
-                                 asked ? (lockon.component == target.component ? "SAME as the missile's"
-                                                                              : "DIFFERS from the missile's")
-                                       : lockonNote.c_str(),
-                                 lockon.socketName.empty() ? "<none>" : lockon.socketName.c_str());
-                    }
-                }
-                std::string encodeNote;
-                const std::vector<std::uint8_t> payload =
-                    dsh::game::encode_ammo_spawn(request, encodeNote);
-                if (payload.empty()) {
-                    dsh::game::note_ammo_refused();
-                    if (ammoNoteCount++ < 8) {
-                        DSH_WARN("puppetsession: a captured projectile was NOT SENT: %s",
-                                 encodeNote.c_str());
-                    }
-                    continue;
-                }
-
-                if (!firstAmmoLinePrinted) {
-                    firstAmmoLinePrinted = true;
-                    float speed = 0.0f, lifespan = 0.0f, operating = 0.0f, homing = 0.0f;
-                    std::memcpy(&operating, sample.params + 0x00, sizeof(operating));
-                    std::memcpy(&lifespan, sample.params + 0x04, sizeof(lifespan));
-                    std::memcpy(&speed, sample.params + 0x08, sizeof(speed));
-                    std::memcpy(&homing, sample.params + 0x9C, sizeof(homing));
-                    DSH_INFO("ammo: the FIRST projectile of this session is class '%s' -- operating %.1f, "
-                             "lifespan %.2f, speed %.1f, homing %.2f, payload %zu byte(s)",
-                             request.classPath.c_str(), static_cast<double>(operating),
-                             static_cast<double>(lifespan), static_cast<double>(speed),
-                             static_cast<double>(homing), payload.size());
-                }
-                for (const auto& peer : session.peers()) {
-                    if (peer.state != dsh::net::PeerState::connected) continue;
-                    session.send_ammo_spawn_to(peer.id, ammoSequence++, payload);
-                    ++ammoSent;
-                }
-            }
-        }
-
-        {
-            const int published = g_ammoCreatedPublished.load(std::memory_order_acquire);
-            for (int i = 0; i < published && i < kAmmoProbeSlots; ++i) {
-                if (ammoProbeDone[i]) continue;
-                const AmmoCreatedSlot& slot = g_ammoCreatedSlot[i];
-                if (now < slot.ms + kAmmoProbeDelayMs) continue;
-                ammoProbeDone[i] = true;
-                const std::uint64_t ageMs = now - slot.ms;
-                std::string goneWhy;
-                if (!dsh::reflect::object_is_still_registered(slot.actor, goneWhy)) {
-                    DSH_INFO("ammo: the copy 0x%llX is GONE %llu ms after it was created (%s) -- it did not "
-                             "live long enough to be asked whether it moved",
-                             static_cast<unsigned long long>(slot.actor),
-                             static_cast<unsigned long long>(ageMs),
-                             goneWhy.empty() ? "no reason given" : goneWhy.c_str());
-                    continue;
-                }
-                dsh::reflect::ActorPlacement at;
-                std::string atNote;
-                if (!dsh::reflect::read_actor_placement(slot.actor, at, atNote)) {
-                    DSH_WARN("ammo: the copy 0x%llX was still registered %llu ms after it was created, but its "
-                             "position could NOT be read (%s) -- so 'it moved' and 'it did not' are both "
-                             "unanswered for this one",
-                             static_cast<unsigned long long>(slot.actor),
-                             static_cast<unsigned long long>(ageMs), atNote.c_str());
-                    continue;
-                }
-
-                const bool readAsOrigin =
-                    at.locationCm[0] == 0.0f && at.locationCm[1] == 0.0f && at.locationCm[2] == 0.0f;
-                const bool spawnedAtOrigin = slot.locationCm[0] == 0.0f && slot.locationCm[1] == 0.0f &&
-                                             slot.locationCm[2] == 0.0f;
-                if (readAsOrigin && !spawnedAtOrigin) {
-                    DSH_WARN("ammo: the copy 0x%llX answered (0.0, 0.0, 0.0) %llu ms after it was created -- "
-                             "that is a REFUSED read and not a place: the actor was collected between the "
-                             "liveness check and the call, so whether it moved is NOT measured for this one",
-                             static_cast<unsigned long long>(slot.actor),
-                             static_cast<unsigned long long>(ageMs));
-                    continue;
-                }
-                const float dx = at.locationCm[0] - slot.locationCm[0];
-                const float dy = at.locationCm[1] - slot.locationCm[1];
-                const float dz = at.locationCm[2] - slot.locationCm[2];
-                const float movedCm = std::sqrt(dx * dx + dy * dy + dz * dz);
-
-                const char* verdict =
-                    movedCm >= 25.0f
-                        ? "so the engine IS flying it"
-                        : (movedCm <= 1.0f
-                               ? "so it has NOT moved at all -- a copy at its spawn point is a copy that never "
-                                 "started flying"
-                               : "so it moved a little -- neither parked nor flying");
-                DSH_INFO("ammo: the copy 0x%llX %s: %.1f cm in %llu ms, from (%.1f, %.1f, %.1f) to "
-                         "(%.1f, %.1f, %.1f); its params now -- %s",
-                         static_cast<unsigned long long>(slot.actor), verdict,
-                         static_cast<double>(movedCm), static_cast<unsigned long long>(ageMs),
-                         static_cast<double>(slot.locationCm[0]), static_cast<double>(slot.locationCm[1]),
-                         static_cast<double>(slot.locationCm[2]), static_cast<double>(at.locationCm[0]),
-                         static_cast<double>(at.locationCm[1]), static_cast<double>(at.locationCm[2]),
-                         dsh::reflect::ammo_params_text(slot.actor).c_str());
-            }
-        }
+        };
 
         const std::uint64_t applyNowMs = steady_ms();
         if (applyNowMs >= nextInterpApplyMs) {
             DSH_TIME_WALK("loop:interp");
             nextInterpApplyMs = applyNowMs + kPoseApplyIntervalMs;
             for (auto& slot : dolls.slots()) {
-                if (!slot || !slot->interpHave || slot->actors.empty()) continue;
+                if (!slot) continue;
                 dsh::game::PuppetDoll& doll = *slot;
 
-                const dsh::sync::PlaybackClock::Frame frame = doll.clock.frame(applyNowMs, kInterpDelayMs);
-                const dsh::sync::PoseOutput out = doll.interp.sample(frame.renderMs, frame.samplerNowMs);
+                const dsh::sync::PlayoutClock::Frame frame = doll.clock.frame(applyNowMs);
+                if (!frame.have) continue;
+
+                {
+                    std::deque<std::shared_ptr<PositionUpdate>>& pending = doll_pending(doll.peer);
+                    std::shared_ptr<PositionUpdate> due;
+                    while (!pending.empty() && pending.front()->stampMs <= frame.renderMs) {
+                        due = pending.front();
+                        pending.pop_front();
+                    }
+                    if (due) apply_position_update(doll, due);
+                }
+
+                if (!doll.interpHave || doll.actors.empty()) continue;
+                const dsh::sync::PoseOutput out = doll.interp.sample(frame.renderMs, frame.nowMs);
                 if (!out.renderable()) continue;
                 const std::vector<std::uintptr_t> actors = doll.actors;
                 const float px = out.x, py = out.y, pz = out.z;
@@ -6869,7 +5894,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                                 if (puppet_write_aim_pitch(actor, pitch)) ++aimPitchWrites;
                             }
 
-                            note_write_census(kWriteSitePose, static_cast<std::uint64_t>(::GetTickCount64()));
+                            note_write_site(kWriteSitePose);
                         },
                         kPlacementTimeoutMs)) {
                     ++interpApplied;
@@ -6885,31 +5910,51 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
         for (auto& slotOpt : dolls.slots()) {
             if (!slotOpt) continue;
             dsh::game::PuppetDoll* buildDoll = &*slotOpt;
-            if (buildDoll->buildAttempted || !buildDoll->assembler.complete()) continue;
-            dsh::reflect::MachineLoadout incoming;
+            const bool again = buildDoll->buildAttempted;
+            if (again) {
+                if (buildDoll->built || buildDoll->buildRetryAtMs == 0 || now < buildDoll->buildRetryAtMs) {
+                    continue;
+                }
+                buildDoll->buildRetryAtMs = 0;
+                buildDoll->actors.clear();
+            } else if (!buildDoll->assembler.complete()) {
+                continue;
+            }
+            dsh::reflect::MachineLoadout incoming = again ? buildDoll->loadout : dsh::reflect::MachineLoadout{};
             std::string decodeNote;
-            if (!buildDoll->assembler.take(decodeNote, &incoming)) {
+            if (!again && !buildDoll->assembler.take(decodeNote, &incoming)) {
                 DSH_WARN("puppetsession: the manifest from peer %u assembled but did not decode: %s",
                          static_cast<unsigned>(buildDoll->peer.value), decodeNote.c_str());
                 buildDoll->buildAttempted = true;
                 continue;
             }
-            buildDoll->buildAttempted = true;
-
-            buildDoll->loadout = incoming;
-            buildDoll->haveLoadout = !incoming.classPath.empty() && !incoming.className.empty();
             const bool firstDoll = puppetActors.empty();
+            if (again) {
+                buildDoll->buildTries += 1;
+                DSH_WARN("puppetsession: peer %u's machine build is being TRIED AGAIN -- attempt %u of "
+                         "%u. The previous attempt refused inside the engine and produced no puppet, "
+                         "so the same loadout is handed to it once more; this attempt is the "
+                         "measurement of whether that refusal belonged to the moment or to the data",
+                         static_cast<unsigned>(buildDoll->peer.value),
+                         static_cast<unsigned>(buildDoll->buildTries),
+                         static_cast<unsigned>(kBuildAttempts));
+            } else {
+                buildDoll->buildAttempted = true;
+                buildDoll->buildTries = 1;
+                buildDoll->loadout = incoming;
+                buildDoll->haveLoadout = !incoming.classPath.empty() && !incoming.className.empty();
+                DSH_INFO("puppetsession: manifest received from peer %u -- its machine loadout '%s' with %d "
+                         "of 9 slot(s) filled, FDACustomizeData %s, the armour shell's 576 colour bytes "
+                         "%s",
+                         static_cast<unsigned>(buildDoll->peer.value), incoming.className.c_str(),
+                         incoming.slot_count(),
+                         incoming.customizePresent ? "present" : "ABSENT",
+                         incoming.moduleColoringPresent ? "present" : "ABSENT");
+            }
             if (firstDoll) {
                 puppetLoadout = incoming;
                 havePuppetLoadout = buildDoll->haveLoadout;
             }
-            DSH_INFO("puppetsession: manifest received from peer %u -- its machine loadout '%s' with %d "
-                     "of 9 slot(s) filled, FDACustomizeData %s, the armour shell's 576 colour bytes "
-                     "%s",
-                     static_cast<unsigned>(buildDoll->peer.value), incoming.className.c_str(),
-                     incoming.slot_count(),
-                     incoming.customizePresent ? "present" : "ABSENT",
-                     incoming.moduleColoringPresent ? "present" : "ABSENT");
             if (!buildDoll->haveLoadout) {
                 DSH_ERROR("puppetsession: the manifest carried no machine class, so there is "
                           "nothing to spawn -- the peer captured no loadout, and it said so in its "
@@ -7003,8 +6048,26 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                         movementTicksSinceSample = kMovementTicksPerSample;
                     }
                     if (!stats.spawned) {
-                        DSH_ERROR("puppetsession: the machine was NOT spawned -- see the build's "
-                                  "own line above for which step refused");
+                        if (stats.retryable && buildDoll->buildTries < kBuildAttempts) {
+                            buildDoll->buildRetryAtMs = now + kBuildRetryGapMs;
+                            DSH_WARN("puppetsession: peer %u's machine did not spawn, and the refusal is one "
+                                     "a later moment may not repeat (its caveat above says which) -- it will "
+                                     "be tried again in %llu ms (attempt %u of %u). If the second attempt "
+                                     "spawns, the refusal belonged to that moment and not to the data",
+                                     static_cast<unsigned>(buildDoll->peer.value),
+                                     static_cast<unsigned long long>(kBuildRetryGapMs),
+                                     static_cast<unsigned>(buildDoll->buildTries + 1),
+                                     static_cast<unsigned>(kBuildAttempts));
+                        } else if (stats.retryable) {
+                            DSH_ERROR("puppetsession: peer %u's machine did not spawn after %u attempt(s) "
+                                      "-- every attempt refused the same way (see the caveats above), so "
+                                      "this peer stays invisible until it rejoins or the cause is fixed",
+                                      static_cast<unsigned>(buildDoll->peer.value),
+                                      static_cast<unsigned>(buildDoll->buildTries));
+                        } else {
+                            DSH_ERROR("puppetsession: the machine was NOT spawned -- see the build's "
+                                      "own line above for which step refused");
+                        }
                     } else if (stats.modulesMerged == 0) {
 
                         DSH_ERROR("puppetsession: the machine spawned but the game filled NONE of "
@@ -7114,9 +6177,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                       [](const HideTarget& a, const HideTarget& b) { return a.what < b.what; });
         };
 
-        frame_guard_sample(now);
-        mark_watch_pump(now);
-        write_pump(now);
 
         if (g_partsFixRequested.exchange(false)) {
             std::vector<HideTarget> all;
@@ -7155,8 +6215,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                         }
                         ++done;
 
-                        note_write_target(kWriteSiteFixHide, target.component,
-                                          static_cast<std::uint64_t>(::GetTickCount64()));
+                        note_write_site(kWriteSiteFixHide);
                         unsigned char flags = 0;
                         const bool on = dsh::reflect::read_process_bytes(
                                             target.component + kSceneHiddenFlagsOffset, &flags, sizeof(flags)) &&
@@ -7221,8 +6280,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     std::string note;
                     if (!dsh::reflect::set_hidden_in_game(target.component, target.wasHidden, note)) continue;
                     ++done;
-                    note_write_target(kWriteSiteFixShow, target.component,
-                                      static_cast<std::uint64_t>(::GetTickCount64()));
+                    note_write_site(kWriteSiteFixShow);
                     unsigned char flags = 0;
                     if (dsh::reflect::read_process_bytes(target.component + kSceneHiddenFlagsOffset, &flags,
                                                          sizeof(flags)) &&
@@ -7273,8 +6331,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     (void)dsh::reflect::run_on_game_thread([previous]() {
                         std::string note;
                         (void)dsh::reflect::set_hidden_in_game(previous, false, note);
-                        note_write_target(kWriteSiteHideRestore, previous,
-                                          static_cast<std::uint64_t>(::GetTickCount64()));
+                        note_write_site(kWriteSiteHideRestore);
                     }, 250);
                 }
                 hideHeld = target.component;
@@ -7285,8 +6342,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                         DSH_WARN("puppetsession: hide: hiding 0x%llX was refused (%s)",
                                  static_cast<unsigned long long>(target.component), note.c_str());
                     } else {
-                        note_write_target(kWriteSiteHide, target.component,
-                                          static_cast<std::uint64_t>(::GetTickCount64()));
+                        note_write_site(kWriteSiteHide);
                     }
                 }, 400);
                 DSH_INFO("puppetsession: hide: %zu/%zu -- %s is HIDDEN NOW for 1.5 s%s", hideStep, hideCycle.size(),
@@ -7303,8 +6359,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     DSH_WARN("puppetsession: hide: RESTORING 0x%llX was refused (%s) -- it may stay hidden",
                              static_cast<unsigned long long>(restoreOne), note.c_str());
                 } else {
-                    note_write_target(kWriteSiteHideRestore, restoreOne,
-                                      static_cast<std::uint64_t>(::GetTickCount64()));
+                    note_write_site(kWriteSiteHideRestore);
                 }
             }, 400);
             if (!ran) {
@@ -8466,29 +7521,10 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     continue;
                 }
 
-                const std::vector<std::uintptr_t> victims = gone->actors;
-                dolls.slots()[goneSlot].reset();
-                puppetActors.clear();
-                for (const auto& remain : dolls.slots()) {
-                    if (remain && !remain->actors.empty()) {
-                        puppetActors = remain->actors;
-                        break;
-                    }
-                }
-                std::vector<std::uintptr_t> ownersNow;
-                for (const auto& ownerSlot : dolls.slots()) {
-                    if (ownerSlot && !ownerSlot->actors.empty()) {
-                        ownersNow.push_back(ownerSlot->actors.front());
-                    }
-                }
-                dsh::game::set_puppet_owners(ownersNow.data(), ownersNow.size());
                 goneSinceMs[goneSlot] = 0;
                 DSH_INFO("%s peer %u has been gone for 20 s -- its doll was dropped from the table and is "
                          "being destroyed", rolePrefix, static_cast<unsigned>(goneSlot));
-                if (!victims.empty()) {
-                    dsh::reflect::run_on_game_thread(
-                        [victims]() { dsh::reflect::puppet_destroy_actors(victims); }, 2000);
-                }
+                drop_doll_at(dolls, goneSlot, puppetActors, "the peer has been gone for 20 s");
             }
 
             DSH_INFO("%s puppets -- %zu doll(s) in the table, %zu built on this side; %llu datagram(s) "
@@ -8757,14 +7793,14 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     } else if (ability.abilitySystem == 0) {
 
                         abilityText =
-                            "the pointer at is NULL -- the puppet has no ability system, so "
+                            "the pointer is NULL -- the puppet has no ability system, so "
                             "every route that goes through activating an ability is closed";
                     } else {
                         std::string className = dsh::reflect::object_class_name(ability.abilitySystem);
                         if (className.empty()) {
                             className = "<its class could not be named>";
                         }
-                        abilityText = "the pointer at is (0x" +
+                        abilityText = "the pointer is (0x" +
                                       std::to_string(static_cast<unsigned long long>(
                                           ability.abilitySystem)) +
                                       ") and holds a '" + className + "'";
@@ -9030,87 +8066,8 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                     }
                 }
 
-                {
-
-                    const bool anyDoll = std::any_of(dolls.slots().begin(), dolls.slots().end(),
-                                                     [](const auto& s) { return s && !s->actors.empty(); });
-                    if (anyDoll && !animProbeSawPuppet) {
-                        animProbeSawPuppet = true;
-                        animProbeDumps = 0;
-                    }
-
-                    if (sprintEdgeForAnimation.exchange(false) && !animProbeRearmed) {
-                        animProbeRearmed = true;
-                        animProbeDumps = 0;
-                        DSH_INFO("%s the animation tables are RE-ARMED for this sprint edge: the next ten "
-                                 "two-second dumps are the ones that contain the effect being applied",
-                                 rolePrefix);
-                    }
-                    if (animProbeDumps < 10 && ownMachine >= 0x10000) {
-                        ++animProbeDumps;
-                        dump_anim_table(ownMachine, "mine", rolePrefix);
-
-                        for (const auto& animSlot : dolls.slots()) {
-                            if (!animSlot || animSlot->actors.empty()) continue;
-                            const std::string label =
-                                "theirs-" + std::to_string(static_cast<unsigned>(animSlot->peer.value));
-                            dump_anim_table(animSlot->actors.front(), label.c_str(), rolePrefix);
-                        }
-                    }
-
-                    if (ownMachine >= 0x10000) {
-                        log_aim_geometry(ownMachine, "mine", rolePrefix);
-                        std::uint64_t ownHumanoid = 0;
-                        (void)dsh::reflect::read_process_bytes(ownMachine + kMachineHumanoidOffset, &ownHumanoid,
-                                                               sizeof(ownHumanoid));
-                        watch_anim_graph(static_cast<std::uintptr_t>(ownHumanoid), "mine", "humanoid",
-                                         rolePrefix, kHumanoidWatchVars,
-                                         sizeof(kHumanoidWatchVars) / sizeof(kHumanoidWatchVars[0]),
-                                         animWatch, animWatchLinesLeft);
-                        watch_anim_graph(ownMachine, "mine", "pawn", rolePrefix, kLegWatchVars,
-                                         sizeof(kLegWatchVars) / sizeof(kLegWatchVars[0]), animWatch,
-                                         animWatchLinesLeft);
-                        for (const auto& animSlot : dolls.slots()) {
-                            if (!animSlot || animSlot->actors.empty()) continue;
-                            const std::string label =
-                                "theirs-" + std::to_string(static_cast<unsigned>(animSlot->peer.value));
-                            const std::uintptr_t doll = animSlot->actors.front();
-                            log_aim_geometry(doll, label.c_str(), rolePrefix);
-                            std::uint64_t dollHumanoid = 0;
-                            (void)dsh::reflect::read_process_bytes(doll + kMachineHumanoidOffset, &dollHumanoid,
-                                                                   sizeof(dollHumanoid));
-                            watch_anim_graph(static_cast<std::uintptr_t>(dollHumanoid), label.c_str(),
-                                             "humanoid", rolePrefix, kHumanoidWatchVars,
-                                             sizeof(kHumanoidWatchVars) / sizeof(kHumanoidWatchVars[0]),
-                                             animWatch, animWatchLinesLeft);
-                            watch_anim_graph(doll, label.c_str(), "pawn", rolePrefix, kLegWatchVars,
-                                             sizeof(kLegWatchVars) / sizeof(kLegWatchVars[0]), animWatch,
-                                             animWatchLinesLeft);
-                        }
-                    }
-                }
             }
 
-            {
-                std::string watchRefusal;
-                if (!watchStarted) {
-                    if (localPawnMachine < 0x10000) {
-                        watchRefusal = "the local pawn has not been located yet, so there is no machine "
-                                       "whose fields could be swept (" + localPawnRefusal + ")";
-                    } else if (cached_module_walk(kWalkLabelMine) == nullptr) {
-                        watchRefusal = "the component list the watch names its module rows after comes from "
-                                       "the two-second tick's cached walk, and that walk has not run yet on "
-                                       "this side -- NOTHING has been swept, which is not the same as a "
-                                       "sweep that found no move";
-                    } else {
-                        watchRefusal = "the cached thruster walk names no module on this side's machine "
-                                       "(its own line above says why), so the module rows could not be "
-                                       "opened -- and that is a refusal, not a table of zeros";
-                    }
-                }
-                DSH_INFO("%s%s", rolePrefix,
-                         dsh::game::watch_summary_line(watch, watchRefusal).c_str());
-            }
 
             hostWindowMaxSpeed = 0.0f;
 
@@ -9161,7 +8118,6 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
             }
         }
 
-        dsh::game::set_action_capture_enabled(true);
 
         {
             std::string moduleRefusal;
@@ -9327,7 +8283,7 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
         }
         r.detail = std::string(asHost ? "host" : "client") + " ran " + ranText +
                    "; the two directions, this side's own machine first: THIS SIDE sent " +
-                   ", " + std::to_string(r.chunksSent) + " appearance chunk(s) carrying " + ownLoadout +
+                   std::to_string(r.chunksSent) + " appearance chunk(s) carrying " + ownLoadout +
                    " in " + std::to_string(manifestRepeats) + " full pass(es) (" +
                    (manifestAckedPeers.empty() ? std::string("NOT acknowledged by the peer: the repeat "
                                                              "was still running when the session ended")
@@ -9356,8 +8312,8 @@ PuppetSessionResult run_puppet_session(bool asHost, const std::string& address, 
                    std::to_string(velocityFailed) + " failed, the component carried the last written "
                    "value in " + std::to_string(velocitySurvivorHits) + " of " +
                    std::to_string(velocitySurvivorHits + velocitySurvivorMisses) +
-                   " movement sample(s); " + std::to_string(energyApplied) +
-                   std::to_string(energyFailed) + " failed; " +
+                    " movement sample(s); " + std::to_string(energyApplied) +
+                    " energy write(s) succeeded and " + std::to_string(energyFailed) + " failed; " +
                    surge + ".";
     }
     DSH_INFO("puppetsession: %s -- %s", r.ok ? "ok" : "no", r.detail.c_str());

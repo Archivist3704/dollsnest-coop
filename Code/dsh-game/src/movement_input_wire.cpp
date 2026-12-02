@@ -74,28 +74,28 @@ bool read_movement_inputs(std::uintptr_t actor, std::uintptr_t daCharacterClass,
 
     if (!read_bytes(read, actor + kCharacterIgnoreFrictionOffset, &out.ignoreFriction,
                     sizeof(out.ignoreFriction))) {
-        note = "bIgnoreFriction at could not be read";
+        note = "bIgnoreFriction could not be read";
         return false;
     }
     if (!read_bytes(read, actor + kCharacterHoverOffset, &out.hover, sizeof(out.hover))) {
-        note = "bHover at could not be read";
+        note = "bHover could not be read";
         return false;
     }
     if (!read_bytes(read, actor + kCharacterSprintOffset, &out.sprint, sizeof(out.sprint))) {
-        note = "bSprint at could not be read";
+        note = "bSprint could not be read";
         return false;
     }
     if (!read_bytes(read, actor + kCharacterBoostJumpOffset, &out.boostJump, sizeof(out.boostJump))) {
-        note = "bBoostJump at could not be read";
+        note = "bBoostJump could not be read";
         return false;
     }
     if (!read_bytes(read, actor + kCharacterBoostDashOffset, &out.boostDash, sizeof(out.boostDash))) {
-        note = "bBoostDash at could not be read";
+        note = "bBoostDash could not be read";
         return false;
     }
     if (!read_bytes(read, actor + kCharacterRecentInputOffset, out.recentInput,
                     sizeof(out.recentInput))) {
-        note = "RecentObviousControlInputVector at could not be read as three float32";
+        note = "RecentObviousControlInputVector could not be read as three float32";
         return false;
     }
     return true;
@@ -129,7 +129,7 @@ bool read_character_ability_system(std::uintptr_t actor, std::uintptr_t daCharac
 
     std::uintptr_t pointer = 0;
     if (!read_bytes(read, actor + kCharacterAbilitySystemOffset, &pointer, sizeof(pointer))) {
-        note = "AbilitySystem at could not be read";
+        note = "AbilitySystem could not be read";
         return false;
     }
     out.abilitySystem = pointer;
@@ -164,7 +164,7 @@ bool read_energy_timers(std::uintptr_t actor, std::uintptr_t daCharacterClass, E
 
     float pair[2] = {0.0f, 0.0f};
     if (!read_bytes(read, actor + kCharacterIntermissionTimeOffset, pair, sizeof(pair))) {
-        note = "IntermissionTime at and EnergyFastChargeStartTime at could not be read "
+        note = "IntermissionTime and EnergyFastChargeStartTime could not be read "
                "as two float32";
         return false;
     }

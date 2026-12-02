@@ -29,6 +29,7 @@ void game_thread_pause_all(bool paused);
 void game_thread_note_process_event();
 [[nodiscard]] std::uint32_t game_thread_owner_id();
 [[nodiscard]] std::uint32_t game_thread_refused_drains();
+[[nodiscard]] std::uint64_t game_thread_owner_silence_ms();
 
 [[nodiscard]] std::uintptr_t process_event_address();
 [[nodiscard]] std::uint32_t  current_thread_id();

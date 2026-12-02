@@ -160,11 +160,11 @@ bool read_doll_stance(std::uintptr_t actor, std::uintptr_t characterClass, DollS
     }
 
     if (!read(actor + kCharacterDefaultStanceOffset, &out.defaultStance, sizeof(out.defaultStance))) {
-        note = "DefaultStance at could not be read";
+        note = "DefaultStance could not be read";
         return false;
     }
     if (!read(actor + kCharacterCurrentStanceOffset, &out.currentStance, sizeof(out.currentStance))) {
-        note = "CurrentStance at could not be read";
+        note = "CurrentStance could not be read";
         return false;
     }
     return true;

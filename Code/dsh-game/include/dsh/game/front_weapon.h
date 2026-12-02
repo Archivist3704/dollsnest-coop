@@ -16,7 +16,7 @@ inline constexpr std::size_t kMachineFrontWeaponSpanBytes =
     static_cast<std::size_t>(kMachineCurrentFrontWeaponOffset - kMachineFrontWeaponInventoryOffset) +
     sizeof(std::uintptr_t);
 static_assert(kMachineFrontWeaponSpanBytes == 0x18,
-              "FrontWeaponInventory[2] at and CurrentFrontWeapon at are one 0x18-byte span");
+              "FrontWeaponInventory[2] and CurrentFrontWeapon are one 0x18-byte span");
 
 inline constexpr const char* kFrontWeaponApiClass = "DAMachine";
 

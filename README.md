@@ -5,7 +5,7 @@
 A co-op PvE mod for **Dolls Nest**.
 The mod is a native DLL plus a small loader and a list that is preferred when playing over a virtual LAN.
 
-> **Status:** v685, tested on 2 and 3 machines (game 1.3.2). This repository is the source of that build.
+> **Status:** v726, tested on 2 and 3 machines (game 1.3.2). This repository is the source of that build.
 >
 > **Licence:** all rights reserved -- **commercial use is not permitted**. See [Licence](#license).
 
@@ -17,7 +17,7 @@ The mod is a native DLL plus a small loader and a list that is preferred when pl
 
 ### Install
 
-1. Get `DollsNest-coop-v685.zip` from [Releases](../../releases/latest) and extract it into your Steam library:
+1. Get `DollsNest-coop-v726.zip` from [Releases](../../releases/latest) and extract it into your Steam library:
 
    ```
    <Steam library>\steamapps\common\Dolls Nest\
@@ -59,10 +59,10 @@ The mod is a native DLL plus a small loader and a list that is preferred when pl
 Requirements: Visual Studio 2022/2026 build tools (MSVC 19.5x) and CMake 3.2x+.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\build\build.ps1 -BootstrapName dollsnest-coop-v685
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build\build.ps1 -BootstrapName dollsnest-coop-v726
 ```
 
-The output is `out\bin\dollsnest-coop-v685.dll` (plus a `.pdb`). A successful build prints `[build] OK`
+The output is `out\bin\dollsnest-coop-v726.dll` (plus a `.pdb`). A successful build prints `[build] OK`
 and exits 0; a non-zero exit means the script refused to hand over a DLL -- a missing artifact, a name that
 does not match what was asked for, or a DLL older than its sources. The `[build]` warning just above says
 which.
@@ -73,7 +73,7 @@ An offline test suite builds alongside it:
 out\bin\dsh-selftest.exe
 ```
 
-It must print `checks: 734 failures: 0`.
+It must print `checks: 709 failures: 0`.
 
 ### Layout
 
@@ -84,7 +84,7 @@ It must print `checks: 734 failures: 0`.
 | `Code/dsh-reflect` | reading and writing the game's actors (the only place that knows the game's field layout) |
 | `Code/dsh-net` | UDP transport, the session handshake, the packet envelope |
 | `Code/dsh-sync` | interpolation, the playback clock, the send cadence |
-| `Code/dsh-platform` | logging, the hook wrapper, file hashing |
+| `Code/dsh-platform` | logging, crash capture, guarded calls into the engine, the hook wrapper, file hashing |
 | `Code/dsh-selftest` | the offline suite: the parts that need no game |
 | `Code/dsh-proxy` | the `version.dll` shim that makes the game load the mod by itself |
 | `tools/build`, `tools/deploy` | build, deploy to a game directory, package a release |
@@ -99,7 +99,7 @@ host's world is authoritative; a client reports what happened on its side and th
 ### Notes
 
 - `Code/third_party/minhook` is vendored (BSD-2-Clause) -- it is the only third-party dependency.
-- `Code/third_party/layout` is not shipped: the offsets are compiled in and verified at runtime.
+- `Code/third_party/sdk` is not shipped: the offsets are compiled in and verified at runtime.
 - Two machines must run the same build. The log's first screen prints a `file sha256=`; those have to
   match.
 

@@ -13,7 +13,6 @@
 #include "dsh/game/module_component.h"
 #include "dsh/game/movement_input.h"
 #include "dsh/game/movement_state.h"
-#include "dsh/game/observed_watch.h"
 #include "dsh/game/puppet_dolls.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -45,7 +44,8 @@
 #include "dsh/platform/file_digest.h"
 #include "dsh/sync/cadence.h"
 #include "dsh/sync/interpolator.h"
-#include "dsh/sync/playback_clock.h"
+#include "dsh/sync/playout_clock.h"
+#include "dsh/platform/guard.h"
 
 namespace {
 
@@ -212,7 +212,7 @@ void test_interpolator() {
 
     const auto beyondCap = interp.sample(1100 + 100000, 1100 + 100000);
     check(beyondCap.mode == dsh::sync::PoseOutput::Mode::frozen,
-          "beyond the extrapolation cap the pose is FROZEN, not flown forward forever",
+          "a render time past the newest sample is FROZEN -- the doll is never flown forward on a guess",
           "mode=" + std::to_string(static_cast<int>(beyondCap.mode)));
     check(beyondCap.x == 10.0f, "and it is frozen at the last known pose, not an invented one",
           "x=" + std::to_string(beyondCap.x));
@@ -237,101 +237,367 @@ void test_interpolator() {
 
     check(interp.stats().interpolatedFrames >= 1, "interpolated frames are counted");
     check(interp.stats().frozenFrames >= 1, "frozen frames are counted");
-    check(stale.stats().staleFrames >= 1 || aged.mode != dsh::sync::PoseOutput::Mode::noData,
+    check(stale.stats().staleFrames >= 1,
           "staleness is accounted rather than hidden");
 }
 
-void test_playback_clock() {
-    section("playback clock");
+void test_playout_clock() {
+    section("playout clock (the peer is drawn on a delayed timeline)");
 
-    const auto drive = [](dsh::sync::PlaybackClock& clock, bool& monotone, std::uint64_t& worstGapMs) {
+    const std::uint64_t interval = 50;
+    const dsh::sync::PlayoutClock::Config shipped;
+    const std::uint64_t floorMs = shipped.delayFloorMs;
+
+    {
+        dsh::sync::PlayoutClock clock;
+        const std::uint64_t base = 5000;
+        std::uint64_t nextSample = 0;
         std::uint64_t previous = 0;
-        monotone = true;
-        worstGapMs = 0;
-        for (int i = 0; i < 60; ++i) {
+        bool monotone = true;
+        std::uint64_t holds = 0;
 
-            const std::uint64_t stamp = 1000 + static_cast<std::uint64_t>(i) * 50;
-            const std::uint64_t arrival = 1000 + static_cast<std::uint64_t>(i) * 62;
-            clock.note_arrival(stamp, arrival);
-            for (int step = 1; step <= 4; ++step) {
-                const auto frame = clock.frame(arrival + static_cast<std::uint64_t>(step) * 15, 100);
-                if (previous != 0 && frame.renderMs < previous) monotone = false;
-                if (previous != 0 && frame.renderMs > previous) {
-                    const std::uint64_t gap = frame.renderMs - previous;
-                    if (gap > worstGapMs) worstGapMs = gap;
-                }
-                previous = frame.renderMs;
+        for (std::uint64_t now = base; now <= base + 5000; now += 16) {
+            while (nextSample < 100) {
+                const std::uint64_t stamp = 1000 + nextSample * interval;
+                const std::int64_t jitter = static_cast<std::int64_t>((nextSample * 7) % 31) - 15;
+                const std::uint64_t arrival =
+                    static_cast<std::uint64_t>(static_cast<std::int64_t>(base + nextSample * interval) + jitter);
+                if (arrival > now) break;
+                clock.note_sample(stamp, arrival);
+                ++nextSample;
             }
+            const dsh::sync::PlayoutClock::Frame frame = clock.frame(now);
+            if (!frame.have) continue;
+            if (previous != 0 && frame.renderMs < previous) monotone = false;
+            previous = frame.renderMs;
+            if (frame.held) ++holds;
         }
-    };
 
-    {
-        dsh::sync::PlaybackClock clock;
-        bool monotone = false;
-        std::uint64_t worstGapMs = 0;
-        drive(clock, monotone, worstGapMs);
         const auto stats = clock.stats();
-        check(monotone, "the render time never goes backwards while the doll is moving");
-        check(stats.backSteps == 0,
-              "and no advance had to step it back at all",
-              "backSteps=" + std::to_string(stats.backSteps));
-        check(clock.rate() > 0.75 && clock.rate() < 0.85,
-              "the sender's own rate is measured from its stamps (50 ms of stamp per 62 ms of real time)",
-              "rate=" + std::to_string(clock.rate()));
-        check(stats.worstBackwardMs <= 3,
-              "and the pull-back the old formula asked for has cancelled to estimator noise",
-              "worstBackwardMs=" + std::to_string(static_cast<long long>(stats.worstBackwardMs)));
-        check(worstGapMs <= 25,
-              "the render time advances smoothly instead of in whole cadence jumps",
-              "worstGapMs=" + std::to_string(static_cast<unsigned long long>(worstGapMs)));
+        check(monotone, "the render time only ever moves forward");
+        check(holds == 0,
+              "and a +-15 ms arrival jitter never reaches the end of the buffer",
+              "holds=" + std::to_string(holds));
+        check(clock.delayMs() == floorMs,
+              "so the delay stays at its floor -- it is not paid for jitter that is not happening",
+              "delay=" + std::to_string(clock.delayMs()) + " floor=" + std::to_string(floorMs));
+        check(stats.rebases == 0 && stats.anchorJumps == 0,
+              "and the anchor is never jumped: the sender's stamps are a wall clock, so there is no rate to estimate",
+              "rebases=" + std::to_string(stats.rebases) + " anchorJumps=" + std::to_string(stats.anchorJumps));
     }
 
     {
 
-        dsh::sync::PlaybackClock::Config pinned;
-        pinned.minRate = 1.0;
-        pinned.maxRate = 1.0;
-        dsh::sync::PlaybackClock clock(pinned);
-        bool monotone = false;
-        std::uint64_t worstGapMs = 0;
-        drive(clock, monotone, worstGapMs);
+        dsh::sync::PlayoutClock clock;
+        const std::uint64_t base = 15000;
+        std::uint64_t nextSample = 0;
+        std::uint64_t holds = 0;
+
+        for (std::uint64_t now = base; now <= base + 5000; now += 16) {
+            while (nextSample < 100) {
+                const std::uint64_t stamp = 1000 + nextSample * interval;
+                const std::uint64_t arrival = base + nextSample * interval;
+                if (arrival > now) break;
+                clock.note_sample(stamp, arrival);
+                ++nextSample;
+            }
+            const dsh::sync::PlayoutClock::Frame frame = clock.frame(now);
+            if (frame.have && frame.held) ++holds;
+        }
+
+        check(holds == 0, "the shipped band: a clean 20 Hz stream never holds", "holds=" + std::to_string(holds));
+        check(clock.delayMs() == floorMs, "and it sits at the floor", "delay=" + std::to_string(clock.delayMs()));
+    }
+
+        {
+
+        dsh::sync::PlayoutClock clock;
+        const std::uint64_t base = 20000;
+        std::uint64_t nextSample = 0;
+        std::uint64_t holds = 0;
+        const std::uint64_t holeTicks = 8;
+
+        for (std::uint64_t now = base; now <= base + 6000; now += 16) {
+            while (nextSample < 120) {
+                if (nextSample >= 20 && nextSample < 20 + holeTicks) {
+                    ++nextSample;
+                    continue;
+                }
+                const std::uint64_t stamp = 1000 + nextSample * interval;
+                const std::uint64_t arrival = base + nextSample * interval;
+                if (arrival > now) break;
+                clock.note_sample(stamp, arrival);
+                ++nextSample;
+            }
+            const dsh::sync::PlayoutClock::Frame frame = clock.frame(now);
+            if (frame.have && frame.held) ++holds;
+        }
+
         const auto stats = clock.stats();
-        check(stats.backwardRequests >= 50,
-              "control: with the arrival term advanced at 1x, almost every arrival asks to go backward",
-              "backwardRequests=" + std::to_string(stats.backwardRequests));
-        check(stats.worstBackwardMs >= 10,
-              "control: and the pull-back is the cadence error itself, not noise",
-              "worstBackwardMs=" + std::to_string(static_cast<long long>(stats.worstBackwardMs)));
-        check(stats.worstStepBackMs > 0,
-              "control: the clock can only give back what the bounded correction allows per advance",
-              "worstStepBackMs=" + std::to_string(static_cast<long long>(stats.worstStepBackMs)));
+        check(holds == 0 && stats.holdEpisodes == 0,
+              "a 400 ms hole -- a burst of 8 lost datagrams -- is inside the floor, which is what the floor "
+              "is sized for (the buffer holds about the floor minus one interval)",
+              "holds=" + std::to_string(holds) + " episodes=" + std::to_string(stats.holdEpisodes));
+        check(clock.delayMs() == floorMs,
+              "and nothing raises the delay, because nothing reached the end of the buffer",
+              "delay=" + std::to_string(clock.delayMs()));
     }
 
     {
 
-        dsh::sync::PlaybackClock clock;
-        clock.note_arrival(1000, 5000);
-        const auto first = clock.frame(5000, 100);
-        clock.note_arrival(1050, 5150);
-        const auto afterStall = clock.frame(5160, 100);
-        check(afterStall.renderMs >= first.renderMs,
-              "a 150 ms sender stall does not move the render time backwards",
-              "before=" + std::to_string(first.renderMs) + " after=" + std::to_string(afterStall.renderMs));
-        clock.note_arrival(1100, 9000);
-        clock.frame(9010, 100);
-        check(clock.stats().resyncs >= 1,
-              "a multi-second gap is a resync, not a correction",
-              "resyncs=" + std::to_string(clock.stats().resyncs));
+        dsh::sync::PlayoutClock clock;
+        const std::uint64_t base = 22000;
+        std::uint64_t nextSample = 0;
+        std::uint64_t holds = 0;
+        const std::uint64_t holeTicks = 12;
+
+        for (std::uint64_t now = base; now <= base + 6000; now += 16) {
+            while (nextSample < 120) {
+                if (nextSample >= 20 && nextSample < 20 + holeTicks) {
+                    ++nextSample;
+                    continue;
+                }
+                const std::uint64_t stamp = 1000 + nextSample * interval;
+                const std::uint64_t arrival = base + nextSample * interval;
+                if (arrival > now) break;
+                clock.note_sample(stamp, arrival);
+                ++nextSample;
+            }
+            const dsh::sync::PlayoutClock::Frame frame = clock.frame(now);
+            if (frame.have && frame.held) ++holds;
+        }
+
+        const auto stats = clock.stats();
+        check(holds > 0,
+              "a 600 ms hole is PAST the floor, so it does reach the end of the buffer",
+              "holds=" + std::to_string(holds));
+        check(stats.holdEpisodes == 1 && stats.stutters == 1,
+              "it is one short hold, and short holds are the kind the delay can grow to cover",
+              "episodes=" + std::to_string(stats.holdEpisodes) + " stutters=" + std::to_string(stats.stutters));
+        check(clock.delayMs() == floorMs + shipped.delayRaiseMs,
+              "so the delay grows by one step, and a hole that size is covered next time",
+              "delay=" + std::to_string(clock.delayMs()));
     }
 
     {
-        dsh::sync::PlaybackClock clock;
-        const auto none = clock.frame(1000, 100);
-        check(none.renderMs == 0 && none.samplerNowMs == 0,
-              "a clock that has never seen a sample asks for nothing (the interpolator answers noData)");
+        dsh::sync::PlayoutClock::Config cfg;
+        cfg.delayFloorMs = 150;
+        cfg.delayCeilingMs = 400;
+        cfg.delayRaiseMs = 25;
+        dsh::sync::PlayoutClock clock(cfg);
+        const std::uint64_t base = 25000;
+        std::uint64_t nextSample = 0;
+        std::uint64_t holds = 0;
+
+        for (std::uint64_t now = base; now <= base + 4000; now += 16) {
+            while (nextSample < 80) {
+                if (nextSample >= 21 && nextSample <= 24) {
+                    ++nextSample;
+                    continue;
+                }
+                const std::uint64_t stamp = 1000 + nextSample * interval;
+                const std::uint64_t arrival = base + nextSample * interval;
+                if (arrival > now) break;
+                clock.note_sample(stamp, arrival);
+                ++nextSample;
+            }
+            const dsh::sync::PlayoutClock::Frame frame = clock.frame(now);
+            if (frame.have && frame.held) ++holds;
+        }
+
+        const auto stats = clock.stats();
+        check(holds > 0,
+              "a hole past the floor DOES reach the end of the buffer (the band is set to 150 ms here so a "
+              "200 ms hole is past it)",
+              "holds=" + std::to_string(holds));
+        check(stats.holdEpisodes == 1,
+              "and it is one hold, not a stutter that keeps restarting",
+              "episodes=" + std::to_string(stats.holdEpisodes));
+        check(stats.stutters == 1 && stats.pauses == 0,
+              "the hold was short, so it is the kind the delay can cover",
+              "stutters=" + std::to_string(stats.stutters) + " pauses=" + std::to_string(stats.pauses));
+        check(clock.delayMs() == cfg.delayFloorMs + cfg.delayRaiseMs,
+              "the delay is raised once, by one step, so the next break of that size is covered",
+              "delay=" + std::to_string(clock.delayMs()));
+    }
+
+    {
+
+        dsh::sync::PlayoutClock clock;
+        const std::uint64_t base = 30000;
+        std::uint64_t nextSample = 0;
+        std::uint64_t holds = 0;
+
+        for (std::uint64_t now = base; now <= base + 6000; now += 16) {
+            while (nextSample < 120) {
+
+                const std::uint64_t arriveAt = (nextSample < 20) ? nextSample : (nextSample + 60);
+                const std::uint64_t stamp = 1000 + nextSample * interval;
+                const std::uint64_t arrival = base + arriveAt * interval;
+                if (arrival > now) break;
+                clock.note_sample(stamp, arrival);
+                ++nextSample;
+            }
+            const dsh::sync::PlayoutClock::Frame frame = clock.frame(now);
+            if (frame.have && frame.held) ++holds;
+        }
+
+        const auto stats = clock.stats();
+        check(holds > 0, "a player who stands still holds the doll where it is", "holds=" + std::to_string(holds));
+        check(stats.pauses >= 1,
+              "and that hold is counted as a PAUSE -- the sender had nothing to say, so no level of "
+              "delay would have covered it",
+              "pauses=" + std::to_string(stats.pauses));
+        check(stats.stutters == 0 && clock.delayMs() == floorMs,
+              "so the delay is NOT raised for it: standing still must not cost latency later",
+              "stutters=" + std::to_string(stats.stutters) + " delay=" + std::to_string(clock.delayMs()));
+    }
+
+    {
+        dsh::sync::PlayoutClock::Config cfg;
+        cfg.delayFloorMs = 150;
+        cfg.delayCeilingMs = 400;
+        cfg.delayRaiseMs = 25;
+        cfg.cleanWindowMs = 2000;
+        cfg.delayDecayMs = 25;
+        dsh::sync::PlayoutClock clock(cfg);
+        const std::uint64_t base = 35000;
+        std::uint64_t nextSample = 0;
+        std::uint64_t lastSeenDelay = 0;
+
+        for (std::uint64_t now = base; now <= base + 8000; now += 16) {
+            while (nextSample < 160) {
+                if (nextSample >= 21 && nextSample <= 24) {
+                    ++nextSample;
+                    continue;
+                }
+                const std::uint64_t stamp = 1000 + nextSample * interval;
+                const std::uint64_t arrival = base + nextSample * interval;
+                if (arrival > now) break;
+                clock.note_sample(stamp, arrival);
+                ++nextSample;
+            }
+            (void)clock.frame(now);
+            lastSeenDelay = clock.delayMs();
+        }
+
+        check(lastSeenDelay == cfg.delayFloorMs,
+              "after a clean stretch the delay is given back, one step at a time, down to the floor",
+              "delay=" + std::to_string(lastSeenDelay));
+        check(clock.stats().decays >= 1, "and the give-back is counted", "decays=" + std::to_string(clock.stats().decays));
+    }
+
+    {
+        dsh::sync::PlayoutClock clock;
+        const std::uint64_t base = 40000;
+        std::uint64_t now = base;
+        for (std::uint64_t i = 0; i < 20; ++i) {
+            const std::uint64_t stamp = 1000 + i * interval;
+            clock.note_sample(stamp, now);
+            (void)clock.frame(now);
+            now += interval;
+        }
+
+        const std::uint64_t stamp = 1000 + 20 * interval;
+        clock.note_sample(stamp, now + 2000);
+        const dsh::sync::PlayoutClock::Frame frame = clock.frame(now + 2000);
+
+        check(clock.stats().rebases == 1,
+              "a sample that arrives 2 s late re-anchors the timeline exactly once",
+              "rebases=" + std::to_string(clock.stats().rebases));
+        check(frame.depthMs >= static_cast<double>(clock.delayMs()) - 50.0 &&
+                  frame.depthMs <= static_cast<double>(clock.delayMs()) + 50.0,
+              "and the playhead lands one delay behind the newest sample again",
+              "depth=" + std::to_string(frame.depthMs) + " delay=" + std::to_string(clock.delayMs()));
+    }
+
+    {
+        dsh::sync::PlayoutClock clock;
+        clock.note_sample(1000, 5000);
+        clock.note_sample(1050, 5062);
+        const dsh::sync::PlayoutClock::Frame frame = clock.frame(5062);
+        check(frame.nowMs == 1062,
+              "the anchor is the fastest arrival this stream has shown (5000 - 1000), so 'now' on the "
+              "sender's stamps is now - anchor",
+              "nowMs=" + std::to_string(frame.nowMs));
+    }
+
+    {
+        dsh::sync::PlayoutClock clock;
+        dsh::sync::PoseInterpolator interp;
+        dsh::sync::PoseSample a;
+        a.samplerTimeMs = 1000;
+        a.x = 0.0f;
+        interp.push(a);
+        clock.note_sample(1000, 5000);
+        (void)clock.frame(5000);
+
+        clock.reset();
+        interp.clear();
+        check(!clock.running(), "a teleport empties the clock with the buffer, so nothing stale is played");
+
+        dsh::sync::PoseSample b;
+        b.samplerTimeMs = 9000;
+        b.x = 500.0f;
+        interp.push(b);
+        clock.note_sample(9000, 9100);
+        const auto frame = clock.frame(9100);
+        const auto out = interp.sample(frame.renderMs, frame.nowMs);
+        check(out.renderable() && out.x == 500.0f,
+              "and the next sample is drawn where it is, not walked to from the old place",
+              "x=" + std::to_string(out.x));
     }
 }
 
+namespace {
+
+int g_guardSlot = 0;
+
+void guard_thunk_ok(void* context) {
+    if (context != nullptr) *static_cast<int*>(context) = 7;
+}
+
+void guard_thunk_fault(void*) {
+    volatile int* nowhere = reinterpret_cast<volatile int*>(static_cast<std::uintptr_t>(0x10C));
+    *nowhere = 1;
+}
+
+}
+
+void test_guarded_call() {
+    section("guarded call (an engine fault must not take the process down)");
+
+    int slot = 0;
+    const bool ran = dsh::platform::guarded_call(&guard_thunk_ok, &slot);
+    check(ran, "a thunk that does not fault returns true");
+    check(slot == 7, "and it really ran", "slot=" + std::to_string(slot));
+
+    const bool survived = dsh::platform::guarded_call(&guard_thunk_fault, nullptr);
+    const dsh::platform::GuardedCallFault fault = dsh::platform::guarded_call_fault();
+    char code[32];
+    std::snprintf(code, sizeof(code), "0x%08lX", fault.code);
+    char address[32];
+    std::snprintf(address, sizeof(address), "0x%llX", fault.address);
+
+    check(!survived, "a thunk that faults returns false, and this line being reached proves the process "
+                     "is still here");
+    check(fault.code == 0xC0000005ul, "the exception code is recorded, not swallowed", code);
+    check(fault.address == 0x10Cull, "the address it touched is recorded too", address);
+
+    char where[96];
+    std::snprintf(where, sizeof(where), "rip=0x%llX rsp=0x%llX rdi=0x%llX",
+                  fault.rip, fault.rsp, fault.rdi);
+    check(fault.rip != 0 && fault.rsp != 0,
+          "the faulting thread's instruction pointer and stack pointer are recorded as well "
+          "(that is how the object behind a null gets named)", where);
+    check(fault.rip == fault.instruction,
+          "the instruction pointer agrees with the exception address", where);
+
+    g_guardSlot = 0;
+    check(dsh::platform::guarded_call(&guard_thunk_ok, &g_guardSlot),
+          "a later thunk runs normally again -- the guard does not latch");
+    check(g_guardSlot == 7, "and its effect is visible", "slot=" + std::to_string(g_guardSlot));
+}
 void test_tick_grid() {
     section("tick grid (the send cadence, v661)");
 
@@ -450,26 +716,42 @@ void test_pose_stamp_grid() {
     const std::uint64_t interval = 50;
     const std::uint64_t stallTicks = 25;
     const std::uint64_t stallMs = (stallTicks + 1) * interval;
-    const auto drive = [&](bool gridStamps, std::uint64_t& resyncs, std::int64_t& worstStepBack,
+    const auto drive = [&](bool gridStamps, std::uint64_t& rebases, std::uint64_t& biggestJump,
                            bool& monotone, std::uint64_t& lastStampGap) {
-        dsh::sync::PlaybackClock clock;
+        dsh::sync::PlayoutClock clock;
 
         const std::uint64_t arrivalBase = 1000;
         std::uint64_t now = arrivalBase;
         std::uint64_t previousStamp = 0;
+        std::uint64_t previousRender = 0;
         monotone = true;
         lastStampGap = 0;
+        biggestJump = 0;
         for (std::uint64_t i = 0; i < 41; ++i) {
 
             const std::uint64_t gridPoint = (i < 20) ? (i + 1) : (i + 1 + stallTicks);
             const std::uint64_t stamp = (gridStamps ? gridPoint : i + 1) * interval;
             const std::uint64_t arrival = arrivalBase + (gridPoint - 1) * interval;
             while (now < arrival) {
-                (void)clock.frame(now, 100);
+                const auto frame = clock.frame(now);
+                if (frame.have) {
+                    if (previousRender != 0 && frame.renderMs < previousRender) monotone = false;
+                    if (previousRender != 0 && frame.renderMs - previousRender > biggestJump) {
+                        biggestJump = frame.renderMs - previousRender;
+                    }
+                    previousRender = frame.renderMs;
+                }
                 now += 15;
             }
-            clock.note_arrival(stamp, arrival);
-            (void)clock.frame(now, 100);
+            clock.note_sample(stamp, arrival);
+            const auto frame = clock.frame(now);
+            if (frame.have) {
+                if (previousRender != 0 && frame.renderMs < previousRender) monotone = false;
+                if (previousRender != 0 && frame.renderMs - previousRender > biggestJump) {
+                    biggestJump = frame.renderMs - previousRender;
+                }
+                previousRender = frame.renderMs;
+            }
             now += 15;
             if (previousStamp != 0) {
                 if (stamp <= previousStamp) monotone = false;
@@ -477,48 +759,50 @@ void test_pose_stamp_grid() {
             }
             previousStamp = stamp;
         }
-        (void)clock.frame(now, 100);
-        resyncs = clock.stats().resyncs;
-        worstStepBack = clock.stats().worstStepBackMs;
+        (void)clock.frame(now);
+        rebases = clock.stats().rebases;
     };
 
     {
-        std::uint64_t resyncs = 0;
-        std::int64_t worstStepBack = 0;
+        std::uint64_t rebases = 0;
+        std::uint64_t biggestJump = 0;
         bool monotone = false;
         std::uint64_t lastStampGap = 0;
-        drive(true, resyncs, worstStepBack, monotone, lastStampGap);
+        drive(true, rebases, biggestJump, monotone, lastStampGap);
         check(monotone, "grid stamps never go backwards");
         check(lastStampGap == stallMs,
               "the sample after the stall is stamped by the time that actually passed, not by one interval",
               "stampGap=" + std::to_string(lastStampGap) + " expected=" + std::to_string(stallMs));
-        check(resyncs == 0,
-              "and the playback clock never has to resync for a stall the sender already waited out",
-              "resyncs=" + std::to_string(resyncs));
-        check(worstStepBack <= 2,
-              "nor step the render time backwards (this is the 1,466 ms 672-1 measured)",
-              "worstStepBackMs=" + std::to_string(static_cast<long long>(worstStepBack)));
+        check(rebases == 0,
+              "and the timeline is NOT re-anchored: the sender's own stamp already carries the stall, "
+              "so there is nothing to correct",
+              "rebases=" + std::to_string(rebases));
+        const std::uint64_t kept = dsh::sync::PlayoutClock::Config{}.delayFloorMs;
+        check(biggestJump + kept >= stallMs && biggestJump + kept <= stallMs + 2 * interval,
+              "the playhead takes the stall in ONE step -- it was held at the newest sample, so it lands "
+              "the stall further on, less the delay it keeps",
+              "biggestJump=" + std::to_string(biggestJump) + " stall=" + std::to_string(stallMs) +
+                  " kept=" + std::to_string(kept));
     }
     {
 
-        std::uint64_t resyncs = 0;
-        std::int64_t worstStepBack = 0;
+        std::uint64_t rebases = 0;
+        std::uint64_t biggestJump = 0;
         bool monotone = false;
         std::uint64_t lastStampGap = 0;
-        drive(false, resyncs, worstStepBack, monotone, lastStampGap);
+        drive(false, rebases, biggestJump, monotone, lastStampGap);
         check(monotone, "control: a counter is still monotone, which is why this defect looked like a live stream");
         check(lastStampGap == interval,
               "control: the counter reports one interval for the whole stall",
               "stampGap=" + std::to_string(lastStampGap));
-        check(resyncs >= 1,
-              "control: and the playback clock snaps -- which is the regression this test exists to catch",
-              "resyncs=" + std::to_string(resyncs));
-        check(worstStepBack >= 500,
-              "control: with a backward step the size of the stall",
-              "worstStepBackMs=" + std::to_string(static_cast<long long>(worstStepBack)));
+        check(rebases >= 1,
+              "control: a counter cannot carry the stall, so the timeline is re-anchored exactly here",
+              "rebases=" + std::to_string(rebases));
+        check(biggestJump <= interval + 2,
+              "control: and the playhead does NOT jump -- it is the anchor that moves, not the render time",
+              "biggestJump=" + std::to_string(biggestJump));
     }
 }
-
 void test_packet_envelope() {
     section("packet envelope");
 
@@ -1820,14 +2104,14 @@ void test_doll_stance_payload() {
     check(dsh::game::kCharacterIntermissionTimeOffset == 0x0700 &&
               dsh::game::kCharacterFastChargeStartOffset == 0x0704 &&
               dsh::game::kEnergyTimerBytes == 8,
-          "the two energy timers are at and, exactly four bytes apart and eight bytes "
+          "the two energy timers are exactly four bytes apart and eight bytes "
           "in total -- the game's own declarations on DACharacter",
           "intermission=" + std::to_string(dsh::game::kCharacterIntermissionTimeOffset) +
               " fastCharge=" + std::to_string(dsh::game::kCharacterFastChargeStartOffset));
     check(dsh::game::kMachineFrontWeaponInventoryOffset == 0x1620 &&
               dsh::game::kMachineCurrentFrontWeaponOffset == 0x1630 &&
               dsh::game::kMachineFrontWeaponSpanBytes == 0x18,
-          "the two front-weapon fields are at and -- the game's own declarations on "
+          "the two front-weapon fields are adjacent -- the game's own declarations on "
           "ADAMachine -- and their three pointers are one 0x18-byte span",
           "inventory=" + std::to_string(dsh::game::kMachineFrontWeaponInventoryOffset) + " current=" +
               std::to_string(dsh::game::kMachineCurrentFrontWeaponOffset));
@@ -2192,7 +2476,7 @@ void test_machine_movement_offsets() {
           hex_offset(dsh::game::kMovementVelocityOffset));
     check(dsh::game::kMovementModeOffset == 0x0168 &&
               dsh::game::kCustomMovementModeOffset == 0x0169,
-          "MovementMode and CustomMovementMode are two adjacent bytes at and",
+          "MovementMode and CustomMovementMode are two adjacent bytes",
           hex_offset(dsh::game::kMovementModeOffset) + " / " +
               hex_offset(dsh::game::kCustomMovementModeOffset));
     check(dsh::game::kGravityScaleOffset == 0x0150 && dsh::game::kMaxWalkSpeedOffset == 0x018C &&
@@ -2231,7 +2515,7 @@ void test_machine_movement_offsets() {
           hex_offset(dsh::game::kNoControllerPhysicsByteOffset) + ":" +
               std::to_string(dsh::game::kNoControllerPhysicsBitIndex));
     check(dsh::game::kDefaultLandMovementModeOffset == 0x0384,
-          "DefaultLandMovementMode is at and DefaultWaterMovementMode at -- the mode "
+          "DefaultLandMovementMode and DefaultWaterMovementMode are two adjacent bytes -- the mode "
           "the component returns to on landing, read so a mode that reverts is visible rather than "
           "invisible",
           hex_offset(dsh::game::kDefaultLandMovementModeOffset));
@@ -2718,7 +3002,7 @@ void test_machine_movement_input() {
               std::to_string(dsh::game::kCharacterHoverOffset) + ", " +
               std::to_string(dsh::game::kCharacterSprintOffset));
     check(dsh::game::kCharacterBoostJumpOffset == 0x06F0 && dsh::game::kCharacterBoostDashOffset == 0x06F1,
-          "and the two BOOST bytes are at and -- NOT adjacent to the three above, which "
+          "and the two BOOST bytes are NOT adjacent to the three above, which "
           "is why the write is two groups and why the wire keeps the two in their own byte pairs",
           std::to_string(dsh::game::kCharacterBoostJumpOffset) + ", " +
               std::to_string(dsh::game::kCharacterBoostDashOffset));
@@ -2732,7 +3016,7 @@ void test_machine_movement_input() {
 
     check(dsh::game::kMovementInputFlagGroupEnd == 0x06FC &&
               dsh::game::kCharacterRecentInputOffset < dsh::game::kMovementInputFlagGroupEnd,
-          "the flag group's read-modify-write range ends at and CONTAINS, so the flag "
+          "the flag group's read-modify-write range CONTAINS that byte, so the flag "
           "group must be written before the vector or its restored tail would erase it",
           "groupEnd=" + std::to_string(dsh::game::kMovementInputFlagGroupEnd));
     check(std::string(dsh::game::kMovementInputApiClass) == "DACharacter",
@@ -3164,645 +3448,6 @@ void module_walk_stub_iterator(std::uint32_t ,
     }
 }
 
-std::uintptr_t g_watchComponentForFixture = 0;
-
-std::uintptr_t watch_fixed_component(std::uintptr_t, std::uintptr_t& offset, std::uintptr_t& other,
-                                     dsh::game::WatchByteReader) noexcept {
-    offset = dsh::game::kDACharacterMovementOffset;
-    other = 0;
-    return g_watchComponentForFixture;
-}
-
-void test_observed_watch() {
-    section("the differential watch: the offsets, the row table, the guards and the comparison");
-
-    SyntheticMemory mem;
-    if (!mem.ok()) {
-        check(false, "a synthetic class graph could be allocated", "VirtualAlloc failed");
-        return;
-    }
-    SyntheticMemory::set_active(&mem);
-
-    const std::uintptr_t actor   = mem.at(synth::kActor);
-    const std::uintptr_t sibling = mem.at(synth::kSiblingActor);
-    const std::uintptr_t movement = mem.at(synth::kComponent);
-    const std::uintptr_t module  = mem.at(0x7000);
-    const std::uintptr_t comp1   = mem.at(0x7800);
-    const std::uintptr_t comp2   = mem.at(0x7900);
-
-    const std::uintptr_t classSibling   = mem.at(synth::kClassSibling);
-    const std::uintptr_t classMiddle    = mem.at(synth::kClassMiddle);
-    const std::uintptr_t classCharacter = mem.at(synth::kClassCharacter);
-    const std::uintptr_t classMachine   = mem.at(synth::kClassMachine);
-    const std::uintptr_t classDerived   = mem.at(synth::kClassDerivedMove);
-    const std::uintptr_t classOther     = mem.at(synth::kClassOther);
-
-    mem.poke(synth::kActor + synth::kUObjectClassOffset, classSibling);
-    mem.poke(synth::kSiblingActor + synth::kUObjectClassOffset, classOther);
-    mem.poke(synth::kClassSibling + synth::kUStructSuperOffset, classMiddle);
-    mem.poke(synth::kClassMiddle + synth::kUStructSuperOffset, classCharacter);
-    mem.poke(synth::kClassCharacter + synth::kUStructSuperOffset, classMachine);
-    mem.poke(synth::kClassMachine + synth::kUStructSuperOffset, 0);
-    mem.poke(synth::kClassOther + synth::kUStructSuperOffset, 0);
-    mem.poke(synth::kClassDerivedMove + synth::kUStructSuperOffset, 0);
-
-    g_watchComponentForFixture = movement;
-
-    dsh::game::WatchModuleKey noModule;
-
-    {
-        section("the watch catalogue: every offset with the pointer it is read from");
-        check(dsh::game::watch_scalar_rows() != nullptr && dsh::game::kWatchScalarRowCount > 0,
-              "the fixed catalogue is a real array with a count computed from its own macro list",
-              std::to_string(dsh::game::kWatchScalarRowCount) + " row(s)");
-        check(dsh::game::kWatchModuleScalarRows == 2 &&
-                  dsh::game::kWatchStatusRowCount == static_cast<int>(dsh::game::kWatchStatusBytes),
-              "the module contributes bPurged, ModuleLevel and one row per byte of the 0x88-byte "
-              "ModuleStatus block",
-              "statusRows=" + std::to_string(dsh::game::kWatchStatusRowCount));
-        check(dsh::game::watch_row_count(0) ==
-                  dsh::game::kWatchScalarRowCount + dsh::game::kWatchModuleScalarRows +
-                      dsh::game::kWatchStatusRowCount,
-              "the table's size is the fixed rows plus the module's own rows when there are no components",
-              "rows=" + std::to_string(dsh::game::watch_row_count(0)));
-        check(dsh::game::watch_row_count(3) ==
-                  dsh::game::watch_row_count(0) + 3 * dsh::game::kWatchRowsPerComponent,
-              "and exactly four rows per component above that");
-        check(dsh::game::watch_component_count(1000) == dsh::game::kWatchMaxComponents,
-              "a module owning more components than the cap is watched over its first ones only, and the "
-              "cap is a cap on the TABLE and not on the walk",
-              "cap=" + std::to_string(dsh::game::kWatchMaxComponents));
-
-        const auto row_is = [](const char* name, std::uintptr_t offset, dsh::game::WatchKind kind,
-                               dsh::game::WatchGate gate) {
-            const int index = dsh::game::watch_scalar_row_index_of(name);
-            if (index < 0) return false;
-            const dsh::game::WatchRow& row = dsh::game::watch_scalar_rows()[index];
-            return row.offset == offset && row.kind == kind && row.gate == gate;
-        };
-        check(row_is("bIgnoreFriction", 0x06E0, dsh::game::WatchKind::u8,
-                     dsh::game::WatchGate::actor) &&
-                  row_is("bHover", 0x06E1, dsh::game::WatchKind::u8,
-                         dsh::game::WatchGate::actor) &&
-                  row_is("bSprint", 0x06E2, dsh::game::WatchKind::u8,
-                         dsh::game::WatchGate::actor),
-              "the three adjacent Net flag bytes are on the ACTOR at, and "
-              "(DollsNest_classes.hpp:2065-2067)");
-        check(row_is("bBoostJump", 0x06F0, dsh::game::WatchKind::u8,
-                     dsh::game::WatchGate::actor) &&
-                  row_is("bBoostDash", 0x06F1, dsh::game::WatchKind::u8,
-                         dsh::game::WatchGate::actor),
-              "and the two BOOST bytes are the SEPARATE group at and -- the pad between the "
-              "two groups is why a write that assumed five contiguous bytes was wrong once already");
-        check(row_is("RecentInput[0]", 0x06F4, dsh::game::WatchKind::f32,
-                     dsh::game::WatchGate::actor) &&
-                  row_is("RecentInput[2]", 0x06FC, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::actor),
-              "RecentObviousControlInputVector is three float32 from (:2072), the last of them "
-              "ending exactly where IntermissionTime begins");
-        check(row_is("IntermissionTime", 0x0700, dsh::game::WatchKind::f32,
-                     dsh::game::WatchGate::actor) &&
-                  row_is("FastChargeStart", 0x0704, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::actor),
-              "the two energy timers are the two float32 at and (:2073-:2074)");
-        check(row_is("CurrentStance", 0x10F6, dsh::game::WatchKind::u8,
-                     dsh::game::WatchGate::actor) &&
-                  row_is("DefaultStance", 0x10F5, dsh::game::WatchKind::u8,
-                         dsh::game::WatchGate::actor),
-              "and the stance pair is at/ (:2214-:2215)");
-
-        check(row_is("MovementMode", 0x0168, dsh::game::WatchKind::u8,
-                     dsh::game::WatchGate::component) &&
-                  row_is("CustomMovementMode", 0x0169, dsh::game::WatchKind::u8,
-                         dsh::game::WatchGate::component),
-              "MovementMode and CustomMovementMode are the two bytes at/ on the COMPONENT "
-              "(Engine_classes.hpp:6964-6965)");
-        check(row_is("Velocity[0]", 0x00C4, dsh::game::WatchKind::f32,
-                     dsh::game::WatchGate::component) &&
-                  row_is("Acceleration[2]", 0x0234, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::component) &&
-                  row_is("GravityScale", 0x0150, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::component) &&
-                  row_is("MaxWalkSpeed", 0x018C, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::component),
-              "Velocity is at, Acceleration at, GravityScale at and MaxWalkSpeed at "
-              " -- each the game's own offset on the movement component");
-        check(dsh::game::watch_scalar_row_index_of("RequestedVelocity[0]") < 0 &&
-                  dsh::game::watch_scalar_row_index_of("LastUpdateVelocity[0]") < 0 &&
-                  dsh::game::watch_scalar_row_index_of("bJustTeleported(:5)") < 0,
-              "and the three fields that are ALREADY on the two-second movement line -- the probe's own "
-              "LastUpdateVelocity, RequestedVelocity and the bJustTeleported bit -- are deliberately NOT "
-              "duplicated here: this table is for the fields nothing in this project has ever watched, and a "
-              "row that another line already prints every two seconds would spend this line's budget twice");
-
-        check(dsh::game::kDerivedMovementSpanBegin == 0x0AF0 &&
-                  dsh::game::kDerivedMovementSpanEnd == 0x0B40,
-              "the derived block spans.., which is exactly the 0x50 bytes "
-              "UDACharacterMovementComponent adds to UCharacterMovementComponent (`DollsNest_classes.hpp`"
-              ":4273)",
-              hex_offset(dsh::game::kDerivedMovementSpanBegin) + ".." +
-                  hex_offset(dsh::game::kDerivedMovementSpanEnd));
-        check(row_is("OperationalRotation[0]", 0x0AF0, dsh::game::WatchKind::f32,
-                     dsh::game::WatchGate::derived) &&
-                  row_is("OperationalRotationRate[0]", 0x0B14, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::derived) &&
-                  row_is("bFlipRotationToMovement", 0x0B20, dsh::game::WatchKind::u8,
-                         dsh::game::WatchGate::derived) &&
-                  row_is("bUseOperationalWhenStopped", 0x0B21, dsh::game::WatchKind::u8,
-                         dsh::game::WatchGate::derived),
-              "OperationalRotation at, OperationalRotationRate at and the two bools at "
-              "/ (:4277-4281), each carrying the DERIVED gate");
-        check(row_is("MaxAccelerationFalling", 0x0B24, dsh::game::WatchKind::f32,
-                     dsh::game::WatchGate::derived) &&
-                  row_is("MinHoveringZVelocity", 0x0B28, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::derived) &&
-                  row_is("HoveringZAcceleration", 0x0B2C, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::derived),
-              "and the three hover-adjacent floats at, and (:4283-4285)");
-        check(row_is("MaxAccelerationBoostJump", 0x0B30, dsh::game::WatchKind::f32,
-                     dsh::game::WatchGate::derived) &&
-                  row_is("MaxAccelerationBoostDash", 0x0B34, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::derived) &&
-                  row_is("MaxBoostDashSpeed", 0x0B38, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::derived) &&
-                  row_is("BoostDashImpulse", 0x0B3C, dsh::game::WatchKind::f32,
-                         dsh::game::WatchGate::derived),
-              "and the four boost floats at.. (:4286-4289)");
-        check(std::string(dsh::game::kDerivedMovementApiClass) == "DACharacterMovementComponent" &&
-                  std::string(dsh::game::kWatchApiClass) == "DACharacter",
-              "the two class names are the UClass objects' own names, WITHOUT the C++ A/U prefix -- the "
-              "mistake that has already cost this project a round",
-              dsh::game::kDerivedMovementApiClass);
-
-        check(dsh::game::kWatchComponentFields[0].offset == 0x0089 &&
-                  dsh::game::kWatchComponentFields[0].bitIndex == 7 &&
-                  dsh::game::kWatchComponentFields[1].offset == 0x008A &&
-                  dsh::game::kWatchComponentFields[1].bitIndex == 0,
-              "a component's slice starts with UActorComponent's own activation pair -- bit 7 and "
-              " bit 0 (`Engine_classes.hpp:920-921`)");
-        check(dsh::game::kWatchComponentFields[2].offset == 0x0450 &&
-                  dsh::game::kWatchComponentFields[2].kind == dsh::game::WatchKind::ptr &&
-                  dsh::game::kWatchComponentFields[3].offset == 0x0558,
-              "and carries the Niagara component's Asset pointer at and its two flags at "
-              "(`Niagara_classes.hpp:360`, `:369-370`)");
-
-        check(dsh::game::watch_value_text(dsh::game::WatchKind::u8, 1) == "1" &&
-                  dsh::game::watch_value_text(
-                      dsh::game::WatchKind::i32,
-                      static_cast<std::uint64_t>(static_cast<std::uint32_t>(-3))) == "-3",
-              "a u8 prints unsigned and an i32 prints signed -- ModuleLevel is the table's only signed field");
-        {
-            float value = 12.5f;
-            std::uint64_t bits = 0;
-            std::memcpy(&bits, &value, sizeof(bits));
-            check(dsh::game::watch_value_text(dsh::game::WatchKind::f32, bits) == "12.500",
-                  "a float prints with three decimals",
-                  dsh::game::watch_value_text(dsh::game::WatchKind::f32, bits));
-        }
-        check(dsh::game::watch_value_text(dsh::game::WatchKind::ptr, 0x2142B7C9E80ull) == "0x2142B7C9E80",
-              "and a pointer prints as an address with no interpretation at all",
-              dsh::game::watch_value_text(dsh::game::WatchKind::ptr, 0x2142B7C9E80ull));
-        check(dsh::game::watch_kind_bytes(dsh::game::WatchKind::u8) == 1 &&
-                  dsh::game::watch_kind_bytes(dsh::game::WatchKind::f32) == 4 &&
-                  dsh::game::watch_kind_bytes(dsh::game::WatchKind::i32) == 4 &&
-                  dsh::game::watch_kind_bytes(dsh::game::WatchKind::ptr) == 8,
-              "and every kind has the width its read uses");
-    }
-
-    {
-        section("the watch's guards: a zero class, a foreign actor, no component, the derived class");
-        SyntheticMemory::ReadTracker tracker;
-        std::vector<dsh::game::WatchChange> trace;
-
-        {
-            dsh::game::ObservedWatch watch;
-            SyntheticMemory::set_watch_tracker(&tracker);
-            const int rows = dsh::game::watch_begin(watch, actor, 0, classDerived, noModule,
-                                                    SyntheticMemory::watch_read,
-                                                    dsh::game::actor_class_chain_reaches,
-                                                    watch_fixed_component);
-            SyntheticMemory::set_watch_tracker(nullptr);
-            check(rows == dsh::game::watch_row_count(0) && !watch.characterOk && !watch.componentOk,
-                  "a zero class builds the WHOLE row table and passes no guard -- the rows exist "
-                  "unavailable, which is not the same thing as an empty table",
-                  "rows=" + std::to_string(rows));
-            check(tracker.addresses.empty(),
-                  "and not one address was read: with no class, no offset in the table is known to mean "
-                  "anything",
-                  std::to_string(tracker.addresses.size()) + " read(s)");
-            trace.clear();
-            (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 1, 0, trace);
-            check(trace.empty(),
-                  "so a sweep of that table reports NO move -- a refusal cannot manufacture a change");
-        }
-
-        {
-            dsh::game::ObservedWatch watch;
-            dsh::game::watch_begin(watch, sibling, classCharacter, classDerived, noModule,
-                                   SyntheticMemory::read, dsh::game::actor_class_chain_reaches,
-                                   watch_fixed_component);
-            check(!watch.characterOk,
-                  "an actor whose class chain does not reach DACharacter passes no guard either");
-        }
-
-        {
-            g_watchComponentForFixture = 0;
-            dsh::game::ObservedWatch watch;
-            dsh::game::watch_begin(watch, actor, classCharacter, classDerived, noModule,
-                                   SyntheticMemory::read, dsh::game::actor_class_chain_reaches,
-                                   watch_fixed_component);
-            check(watch.characterOk && !watch.componentOk,
-                  "an actor that IS a DACharacter with NO movement component is a DIFFERENT refusal from a "
-                  "foreign actor, and the two have two different next steps");
-            const std::string summary = dsh::game::watch_summary_line(watch, std::string());
-            check(summary.find("NEITHER movement component pointer") != std::string::npos,
-                  "and the summary says exactly that, rather than printing a table of zeros", summary);
-            g_watchComponentForFixture = movement;
-        }
-
-        {
-            mem.poke(synth::kComponent + synth::kUObjectClassOffset, classOther);
-            mem.poke(synth::kClassOther + synth::kUStructSuperOffset, classDerived);
-            mem.poke(synth::kActor + dsh::game::kDACharacterMovementOffset, movement);
-
-            dsh::game::ObservedWatch watch;
-            tracker.addresses.clear();
-            tracker.sawDerivedSpan = false;
-            SyntheticMemory::set_watch_tracker(&tracker);
-            dsh::game::watch_begin(watch, actor, classCharacter, classDerived, noModule,
-                                   SyntheticMemory::watch_read,
-                                   dsh::game::actor_class_chain_reaches, watch_fixed_component);
-            (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 1, 0, trace);
-            SyntheticMemory::set_watch_tracker(nullptr);
-            check(watch.characterOk && watch.componentOk,
-                  "CONTROL: with a component pointer set, both the character and the component guards pass",
-                  hex_offset(watch.component));
-            check(watch.derivedOk,
-                  "and a component whose class chain reaches DACharacterMovementComponent -- TWO levels up, "
-                  "as a Blueprint-generated class really does -- has the block read");
-            check(tracker.sawDerivedSpan,
-                  "THE CONTROL ON THE ADDRESS: the derived span was opened -- so the refusal below is about "
-                  "the guard and not about a watch that never looks",
-                  std::to_string(tracker.addresses.size()) + " read(s)");
-            check(trace.empty(),
-                  "and a FIRST sweep of a live table prints NO move: a baseline is not a change");
-        }
-
-        {
-            mem.poke(synth::kClassOther + synth::kUStructSuperOffset, 0);
-
-            dsh::game::ObservedWatch watch;
-            tracker.addresses.clear();
-            tracker.sawDerivedSpan = false;
-            SyntheticMemory::set_watch_tracker(&tracker);
-            dsh::game::watch_begin(watch, actor, classCharacter, classDerived, noModule,
-                                   SyntheticMemory::watch_read,
-                                   dsh::game::actor_class_chain_reaches, watch_fixed_component);
-            (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 1, 0, trace);
-            SyntheticMemory::set_watch_tracker(nullptr);
-            check(watch.componentOk && !watch.derivedOk,
-                  "an actor whose component chain does NOT reach DACharacterMovementComponent reads the "
-                  "component's own fields and NOT the block");
-            check(!tracker.sawDerivedSpan,
-                  "and NOT ONE of those addresses was opened -- the derived rows are inert, which is the "
-                  "whole reason the second guard exists",
-                  std::to_string(tracker.addresses.size()) + " read(s)");
-            const std::string summary = dsh::game::watch_summary_line(watch, std::string());
-            check(summary.find("does NOT reach DACharacterMovementComponent") != std::string::npos,
-                  "and the summary says so IN WORDS rather than printing the block's absence as a zero",
-                  summary);
-
-            mem.poke(synth::kClassOther + synth::kUStructSuperOffset, classDerived);
-        }
-    }
-
-    {
-        section("the comparison: a baseline is not a move, a refusal is not a value, NaN is one sample");
-        mem.poke(synth::kActor + dsh::game::kDACharacterMovementOffset, movement);
-
-        dsh::game::ObservedWatch watch;
-        dsh::game::watch_begin(watch, actor, classCharacter, classDerived, noModule,
-                               SyntheticMemory::read, dsh::game::actor_class_chain_reaches,
-                               watch_fixed_component);
-        std::vector<dsh::game::WatchChange> trace;
-
-        (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 1, 0, trace);
-        check(trace.empty(), "the first sweep of a live table takes every baseline and prints NOTHING");
-
-        {
-            std::uint64_t expected = 0;
-            for (const dsh::game::WatchSlot& row : watch.rows) {
-                if (!row.available) continue;
-                expected += dsh::game::watch_kind_bytes(row.kind);
-            }
-            check(watch.bytesRead == expected && watch.sweeps == 1,
-                  "the sweep's cost is COUNTED and not estimated: every readable row's own width, summed",
-                  std::to_string(watch.bytesRead) + " byte(s) over " + std::to_string(watch.sweeps) +
-                      " sweep(s)");
-        }
-
-        mem.poke_byte(synth::kActor + 0x06E2, 1);
-        mem.poke_byte(synth::kActor + 0x06E1, 1);
-        mem.poke_f32(synth::kActor + 0x0700, 3.5f);
-        mem.poke_f32(synth::kActor + 0x06F4, -2.25f);
-        trace.clear();
-        (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 2, 50, trace);
-        check(trace.size() == 4, "a sweep with four fields changed prints exactly four moves",
-              std::to_string(trace.size()) + " move(s)");
-        {
-
-            const std::string dump = [&trace] {
-                std::string all;
-                for (const dsh::game::WatchChange& c : trace) {
-                    all += "|";
-                    all += std::string(c.name);
-                    all += " dg=" + std::to_string(c.datagram);
-                    all += " +" + std::to_string(c.millis) + "ms";
-                    all += " " + dsh::game::watch_value_text(c.kind, c.oldValue) + "->" +
-                           dsh::game::watch_value_text(c.kind, c.newValue);
-                }
-                return all;
-            }();
-            check(dump.find("bSprint dg=2 +50ms 0->1") != std::string::npos,
-                  "the sprint byte's move is recorded with its OWN name, the datagram it happened on and "
-                  "the millisecond offset inside that datagram", dump);
-            check(dump.find("bHover dg=2 +50ms 0->1") != std::string::npos,
-                  "and the hover byte's is, in the same sweep -- two one-byte flags that changed in the same "
-                  "datagram are two records and not one", dump);
-            check(dump.find("RecentInput[0] dg=2 +50ms 0.000->-2.250") != std::string::npos,
-                  "and a float is printed as a float: the control-input vector's first component carries the "
-                  "old and the new VALUE and not a pair of raw bit patterns", dump);
-            check(dump.find("IntermissionTime dg=2 +50ms 0.000->3.500") != std::string::npos,
-                  "and so is the intermission timer, whose old value is a measured 0.000 and not an "
-                  "'unread' placeholder -- a baseline is not a move", dump);
-        }
-
-        trace.clear();
-        (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 3, 100, trace);
-        check(trace.empty(), "a sweep in which nothing moves prints NOTHING -- not a repeated table");
-
-        const float nan = std::nanf("");
-        mem.poke_f32(synth::kActor + 0x0704, nan);
-        trace.clear();
-        (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 4, 150, trace);
-        const std::size_t nanMoves = trace.size();
-        trace.clear();
-        (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 5, 200, trace);
-        check(nanMoves <= 1 && trace.empty(),
-              "a field holding a NaN moves ONCE and then compares equal to itself -- a NaN can never be a "
-              "permanent change",
-              "first=" + std::to_string(nanMoves) + " second=" + std::to_string(trace.size()));
-
-        dsh::game::ObservedWatch cut;
-        dsh::game::watch_begin(cut, actor, classCharacter, classDerived, noModule,
-                               SyntheticMemory::read, dsh::game::actor_class_chain_reaches,
-                               watch_fixed_component);
-        cut.characterOk = false;
-        trace.clear();
-        (void)dsh::game::watch_step(cut, dsh::game::WatchModuleSample{}, 6, 250, trace);
-        check(trace.empty(),
-              "a row whose guard no longer holds is NOT read and NOT compared -- no gate can manufacture a "
-              "transition out of a refusal");
-    }
-
-    {
-        section("the module's rows: the two scalars, the 0x88-byte block and every component's bytes");
-
-        constexpr std::size_t kModuleOffset = 0x7000;
-        constexpr std::size_t kComp1Offset  = 0x7800;
-        constexpr std::size_t kComp2Offset  = 0x7900;
-        constexpr std::size_t kAssetOffset  = 0x7A00;
-
-        dsh::game::WatchModuleKey key;
-        key.module = module;
-        key.componentCount = 2;
-        key.firstComponent = comp1;
-        key.usable = true;
-        key.componentNames.push_back("Ni_ThrusterFlame_L");
-        key.componentNames.push_back("Ni_ThrusterFlame_R");
-
-        dsh::game::WatchModuleSample sample;
-        sample.module = module;
-        sample.usable = true;
-        sample.purgedRead = true;
-        sample.levelRead = true;
-        sample.level = 1;
-        sample.statusRead = true;
-        dsh::game::WatchModuleSample::Component c1;
-        c1.address = comp1;
-        c1.name = "Ni_ThrusterFlame_L";
-        c1.activationRead = true;
-        c1.niagara = true;
-        c1.assetRead = true;
-        c1.asset = mem.at(kAssetOffset);
-        c1.niagaraFlagsRead = true;
-        dsh::game::WatchModuleSample::Component c2;
-        c2.address = comp2;
-        c2.name = "Ni_ThrusterFlame_R";
-        c2.activationRead = true;
-        c2.niagara = false;
-        sample.components.push_back(c1);
-        sample.components.push_back(c2);
-
-        mem.poke_byte(kComp1Offset + 0x0089, 0x80);
-        mem.poke_byte(kComp2Offset + 0x008A, 0x01);
-        mem.poke(kComp1Offset + 0x0450, mem.at(kAssetOffset));
-        mem.poke_byte(kComp1Offset + 0x0558, 0x03);
-
-        dsh::game::ObservedWatch watch;
-        dsh::game::watch_begin(watch, actor, classCharacter, classDerived, key, SyntheticMemory::read,
-                               dsh::game::actor_class_chain_reaches, watch_fixed_component);
-        std::vector<dsh::game::WatchChange> trace;
-        (void)dsh::game::watch_step(watch, sample, 1, 0, trace);
-        check(trace.empty(), "the module's rows take their baseline silently, like every other row");
-        check(watch.moduleRows == dsh::game::kWatchModuleScalarRows + dsh::game::kWatchStatusRowCount &&
-                  watch.componentRows == 2 * dsh::game::kWatchRowsPerComponent,
-              "and the table carries the module's own rows plus four rows per component",
-              "module=" + std::to_string(watch.moduleRows) + " component=" +
-                  std::to_string(watch.componentRows));
-
-        {
-            std::uint8_t before = 0;
-            SyntheticMemory::read(mem.at(kModuleOffset + 0x0228), &before, 1);
-            mem.poke_byte(kModuleOffset + 0x0228, 1);
-            std::uint8_t after = 0;
-            SyntheticMemory::read(mem.at(kModuleOffset + 0x0228), &after, 1);
-            check(before == 0 && after == 1,
-                  "THE FIXTURE'S OWN CONTROL: the module's bPurged byte really moved from 0 to 1 in the "
-                  "block the watch reads it from -- so a sweep that reports no move is the watch's failure "
-                  "and not the fixture's",
-                  "before=" + std::to_string(static_cast<unsigned>(before)) + " after=" +
-                      std::to_string(static_cast<unsigned>(after)));
-        }
-        sample.purged = 1;
-        sample.level = 2;
-        sample.status[5] = 0x40;
-        sample.components[1].isActive = 1;
-
-        mem.poke(kModuleOffset + dsh::game::kWatchModuleLevelOffset, 2);
-        mem.poke_byte(kModuleOffset + dsh::game::kWatchStatusOffset + 5, 0x40);
-        mem.poke_byte(kComp2Offset + 0x008A, 0x02);
-        trace.clear();
-        (void)dsh::game::watch_step(watch, sample, 2, 50, trace);
-        bool sawPurged = false, sawLevel = false, sawStatus = false, sawComponent = false;
-        std::string moduleDump;
-        for (const dsh::game::WatchChange& change : trace) {
-            moduleDump += "|";
-            moduleDump += std::string(change.name);
-            moduleDump += " " + dsh::game::watch_value_text(change.kind, change.oldValue) + "->" +
-                          dsh::game::watch_value_text(change.kind, change.newValue);
-            if (change.name.find("bPurged") != std::string::npos) sawPurged = true;
-            if (change.name.find("ModuleLevel") != std::string::npos) sawLevel = true;
-            if (change.name.find("ModuleStatus[5]") != std::string::npos) sawStatus = true;
-            if (change.name.find("Ni_ThrusterFlame_R.bIsActive") != std::string::npos) {
-                sawComponent = (change.oldValue == 1 && change.newValue == 0);
-            }
-        }
-        check(sawPurged && sawLevel,
-              "bPurged and ModuleLevel move under their own names, with the offsets they came from",
-              moduleDump);
-        check(sawStatus,
-              "and ONE BYTE of the 0x88-byte ModuleStatus block is reported BY ITS OFFSET inside the block "
-              "-- one line per byte that moved, never the whole 136-byte row", moduleDump);
-        check(sawComponent,
-              "and a component's activation byte is named after the COMPONENT and reported as its BIT -- "
-              "the byte read 0x01 and the BIT is what moved, so the row reports 1 -> 0 and not 2 -> 0",
-              moduleDump);
-        check(watch.statusChanges >= 1 && watch.statusBytesMoved >= 1,
-              "the two status counters count the same move from both directions -- how many status bytes "
-              "moved, and how many distinct ones",
-              "statusChanges=" + std::to_string(watch.statusChanges));
-
-        sample.components[1].isActive = 0;
-        sample.purged = 0;
-        sample.level = 1;
-        sample.status[5] = 0;
-        mem.poke_byte(kModuleOffset + dsh::game::kWatchStatusOffset + 5, 0x00);
-        mem.poke_byte(kComp2Offset + 0x008A, 0x00);
-        trace.clear();
-        (void)dsh::game::watch_step(watch, sample, 3, 100, trace);
-        bool sawInertMove = false;
-        for (const dsh::game::WatchChange& change : trace) {
-            if (change.name.find("Ni_ThrusterFlame_R.Asset") != std::string::npos ||
-                change.name.find("Ni_ThrusterFlame_R.") != std::string::npos) {
-                sawInertMove = true;
-            }
-        }
-        check(!sawInertMove,
-              "and the two rows of a component that is NOT a Niagara component never move -- there is no "
-              "Asset to report, and a refusal is not a value");
-
-        dsh::game::ObservedWatch blind;
-        dsh::game::WatchModuleKey emptyKey;
-        emptyKey.componentCount = 2;
-        dsh::game::watch_begin(blind, actor, classCharacter, classDerived, emptyKey, SyntheticMemory::read,
-                               dsh::game::actor_class_chain_reaches, watch_fixed_component);
-        dsh::game::WatchModuleSample named;
-        named.module = module;
-        named.usable = true;
-        named.purgedRead = true;
-        named.purged = 1;
-        named.statusRead = true;
-        trace.clear();
-        (void)dsh::game::watch_step(blind, named, 1, 0, trace);
-        check(trace.empty(),
-              "a module sample arriving over a key that named no module takes its BASELINE and prints no "
-              "move -- the row's address is rebuilt from the sample and its first read is not a change",
-              std::to_string(trace.size()) + " move(s)");
-        const std::string blindSummary = dsh::game::watch_summary_line(blind, std::string());
-        check(blindSummary.find("NOT opened") != std::string::npos ||
-                  blindSummary.find("no walk has named a module") != std::string::npos,
-              "and the summary says the module's rows were never opened, rather than printing them as "
-              "zeros", blindSummary);
-        (void)kModuleOffset;
-        (void)kComp1Offset;
-        (void)kComp2Offset;
-    }
-
-    {
-        section("the summary line: its wording and its measured length");
-        dsh::game::WatchModuleKey key;
-        key.module = module;
-        key.componentCount = 8;
-        for (int i = 0; i < 8; ++i) {
-            key.componentNames.push_back("Ni_ThrusterFlame_" + std::to_string(i));
-        }
-
-        dsh::game::ObservedWatch watch;
-        dsh::game::watch_begin(watch, actor, classCharacter, classDerived, key, SyntheticMemory::read,
-                               dsh::game::actor_class_chain_reaches, watch_fixed_component);
-        std::vector<dsh::game::WatchChange> trace;
-        (void)dsh::game::watch_step(watch, dsh::game::WatchModuleSample{}, 42, 2100, trace);
-        const std::string summary = dsh::game::watch_summary_line(watch, std::string());
-        const std::vector<std::string> tableLines = dsh::game::watch_table_lines(watch);
-        std::string table;
-        std::size_t longestTableLine = 0;
-        for (const std::string& l : tableLines) {
-            table += l;
-            longestTableLine = (std::max)(longestTableLine, l.size());
-        }
-        std::printf(" [note] the watch summary renders %zu character(s); the table is %zu line(s), longest "
-                    "%zu, over %d row(s); the log body holds 1009\n",
-                    summary.size(), tableLines.size(), longestTableLine,
-                    dsh::game::watch_row_count(key.componentCount));
-        std::fflush(stdout);
-        check(summary.size() < 1009,
-              "the two-second watch summary fits the log's 1009-byte body with eight components",
-              std::to_string(summary.size()) + " character(s)");
-        check(longestTableLine < 1009 && tableLines.size() > 1,
-              "and so does EVERY line of the once-per-session table, which is CHUNKED rather than handed "
-              "over as one string for exactly this reason -- the log's `vsnprintf` drops the tail of anything "
-              "past 1009 characters without a mark, and a list whose tail was dropped reads like a complete "
-              "one", std::to_string(tableLines.size()) + " line(s), longest " +
-                            std::to_string(longestTableLine));
-        check(table.find("Ni_ThrusterFlame_7.(4 rows)") != std::string::npos &&
-                  table.find("BoostDashImpulse") != std::string::npos &&
-                  table.find("ModuleStatus(.., one row per byte)") != std::string::npos &&
-                  table.find("bSprint") != std::string::npos,
-              "and THAT list names every watched row -- the sprint byte, the derived block's last row, the "
-              "eighth component and the status block as its span -- while the trace prints a component's "
-              "WHOLE name (component and field) whenever one of its rows moves, so summarising the four "
-              "per-component fields once loses nothing");
-        check(summary.find("bSprint") != std::string::npos &&
-                  summary.find("LIST TRUNCATED HERE") != std::string::npos,
-              "the bounded summary names the rows that fit its own budget and SAYS IN WORDS that the rest "
-              "are on the table line -- it is the GUARD-REFUSAL case above that makes this line longest, "
-              "and a list truncated without a word is the confusion this pair of lines exists to prevent");
-        check(summary.find("datagram(s) swept") != std::string::npos,
-              "it states how many datagrams were swept, which is what makes every count beside it a rate "
-              "rather than a claim");
-
-        const std::string refused =
-            dsh::game::watch_summary_line(watch, "the local pawn has not been located yet");
-        check(refused.find("NOT started") != std::string::npos &&
-                  refused.find("the local pawn has not been located yet") != std::string::npos &&
-                  refused.find("swept") == std::string::npos,
-              "a watch that never started prints its reason and NO counters -- zeros there would be a "
-              "measurement nobody took", refused);
-
-        dsh::game::WatchChange change;
-        const std::string sprintName = "bSprint";
-        change.name = sprintName;
-        change.kind = dsh::game::WatchKind::u8;
-        change.oldValue = 0;
-        change.newValue = 1;
-        change.datagram = 1180;
-        change.millis = 59000;
-        const std::string line = dsh::game::watch_change_line(change);
-        check(line.find("dg=1180") != std::string::npos && line.find("+59000ms") != std::string::npos &&
-                  line.find("bSprint") != std::string::npos &&
-                  line.find("changed from 0 to 1") != std::string::npos,
-              "the per-move line carries the datagram, the elapsed milliseconds, the field's own name and "
-              "the old and new values", line);
-        std::printf(" [note] a watch move line renders %zu character(s), and the log body holds 1009\n",
-                    line.size());
-        std::fflush(stdout);
-    }
-
-    SyntheticMemory::set_watch_tracker(nullptr);
-    SyntheticMemory::set_active(nullptr);
-}
-
 void test_ammo_spawn_wire() {
     using dsh::game::decode_ammo_spawn;
     using dsh::game::encode_ammo_spawn;
@@ -3829,7 +3474,7 @@ void test_ammo_spawn_wire() {
     const std::vector<std::uint8_t> bytes = encode_ammo_spawn(sent, note);
     check(!bytes.empty() && note.empty(), "a clean projectile encodes with no note", note);
 
-    const std::size_t expected = 3 + (2 + sent.classPath.size()) + (2 + sent.speedCurvePath.size()) + 2 +
+    const std::size_t expected = 3 + 8 + (2 + sent.classPath.size()) + (2 + sent.speedCurvePath.size()) + 2 +
                                  (2 + sent.damageTypePath.size()) + 1 + (2 + sent.targetName.size()) + 12 +
                                  12 + dsh::game::kAmmoParamsBytes;
     check(bytes.size() == expected, "and its length is exactly the layout written in the header",
@@ -3888,7 +3533,7 @@ void test_ammo_spawn_wire() {
     }
 
     {
-        const std::size_t kindAt = 3 + (2 + sent.classPath.size()) + (2 + sent.speedCurvePath.size()) + 2 +
+        const std::size_t kindAt = 3 + 8 + (2 + sent.classPath.size()) + (2 + sent.speedCurvePath.size()) + 2 +
                                    (2 + sent.damageTypePath.size());
         dsh::reflect::AmmoSpawnRequest out;
         std::vector<std::uint8_t> truncated(bytes.begin(), bytes.end() - 1);
@@ -3930,6 +3575,41 @@ void test_ammo_spawn_wire() {
         emptyClass.resize(emptyClass.size() + dsh::game::kAmmoParamsBytes, 0);
         check(!decode_ammo_spawn(emptyClass, out, note), "a payload naming no class is refused", note);
     }
+}
+
+void test_ammo_unnamed_pointer() {
+    section("the projectile's three pointers (a null is never sent on purpose)");
+    using dsh::game::AmmoPointerPath;
+
+    const AmmoPointerPath nullCurve{0, ""};
+    const AmmoPointerPath namedCurve{0x123456, "/Game/Weapons/Ammo/C_Speed.C_Speed"};
+
+    check(dsh::game::ammo_unnamed_pointer(nullCurve, nullCurve, nullCurve).empty(),
+          "all three null on the sender passes -- the far side gets null there and its own game had null too");
+
+    check(dsh::game::ammo_unnamed_pointer(namedCurve, nullCurve, nullCurve).empty(),
+          "a pointer that has a name passes");
+
+    const std::string one = dsh::game::ammo_unnamed_pointer(AmmoPointerPath{0x9ABCDE, ""}, nullCurve,
+                                                            nullCurve);
+    check(!one.empty(), "a real object with no name is refused", one);
+    check(one.find("speed transition curve") != std::string::npos &&
+              one.find("0x9ABCDE") != std::string::npos,
+          "and the refusal names which pointer and at what address", one);
+
+    const std::string two = dsh::game::ammo_unnamed_pointer(AmmoPointerPath{0x100000, ""},
+                                                            AmmoPointerPath{0x200000, ""}, nullCurve);
+    check(two.find("speed transition curve") != std::string::npos &&
+              two.find("point damage transition curve") != std::string::npos,
+          "two unnamed pointers are both named in one refusal", two);
+
+    const std::string damageOnly = dsh::game::ammo_unnamed_pointer(nullCurve, nullCurve,
+                                                                   AmmoPointerPath{0x300000, ""});
+    check(damageOnly.find("damage type") != std::string::npos,
+          "the damage type is covered as well", damageOnly);
+
+    check(dsh::game::ammo_unnamed_pointer(AmmoPointerPath{0x80, ""}, nullCurve, nullCurve).empty(),
+          "a value below 0x10000 counts as null, not as an unnamed object");
 }
 
 void test_ammo_copy_damage() {
@@ -4232,7 +3912,7 @@ void test_thruster_module_component_walk() {
               hex_offset(dsh::game::kActorComponentIsActiveOffset));
     check(dsh::game::kNiagaraComponentAssetOffset == 0x0450 &&
               dsh::game::kNiagaraComponentFlagsOffset == 0x0558,
-          "a Niagara component's own system pointer is Asset at and its two flags are the byte at "
+          "a Niagara component's own system pointer is Asset and its two flags sit just after it "
           " -- Niagara_classes.hpp:360 and :369-370",
           hex_offset(dsh::game::kNiagaraComponentAssetOffset) + " + " +
               hex_offset(dsh::game::kNiagaraComponentFlagsOffset));
@@ -4343,7 +4023,7 @@ void test_thruster_module_component_walk() {
     const std::uint64_t walkOuterReads = g_moduleOuterReads;
 
     check(walked && report.moduleRead && report.module == mem.at(modulewalk::kModule),
-          "the module is found through ADAMachine::Thruster at and not by a name lookup",
+          "the module is found through ADAMachine::Thruster, not by a name lookup",
           walked ? ("module=" + hex_offset(report.module)) : report.note);
     check(report.moduleUsable && report.levelRead && report.level == 5 && report.purgedRead &&
               !report.purged && report.meshRead && report.mesh == mem.at(modulewalk::kMesh),
@@ -4793,10 +4473,10 @@ void test_peer_list() {    section("discovery: the peer list (v533)");
     std::vector<std::uint32_t> out;
     std::string note;
 
-    check(dsh::net::parse_peer_addresses("26.53.188.139\n192.168.71.24\n", out, note),
+    check(dsh::net::parse_peer_addresses("26.53.77.88\n192.168.71.24\n", out, note),
           "two plain addresses parse", note);
     check(out.size() == 2, "and both are kept", "count=" + std::to_string(out.size()));
-    check(out.size() == 2 && out[0] == 0x1A35BC8Bu, "the first is 26.53.188.139 in host order",
+    check(out.size() == 2 && out[0] == 0x1A354D58u, "the first is 26.53.77.88 in host order",
           out.empty() ? std::string() : hex_offset(out[0]));
     check(out.size() == 2 && out[1] == 0xC0A84718u, "the second is 192.168.71.24 in host order",
           out.size() < 2 ? std::string() : hex_offset(out[1]));
@@ -5043,36 +4723,56 @@ void test_file_digest() {
                               std::to_wstring(GetCurrentProcessId());
     const std::wstring path = stem + L".bin";
 
-    {
-        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        bool wrote = false;
-        if (f != INVALID_HANDLE_VALUE) {
-            DWORD put = 0;
-            wrote = WriteFile(f, "abc", 3, &put, nullptr) != 0 && put == 3;
-            CloseHandle(f);
-        }
-        check(wrote, "a three-byte file was written");
+    struct Attempt {
+        bool                     wrote = false;
+        int                      tries = 0;
+        dsh::platform::FileDigest digest{};
+    };
 
-        const auto d = dsh::platform::file_sha256_prefix(path.c_str());
-        check(d.ok, "the three-byte file hashes", std::string(d.error));
-        check(std::strcmp(d.hex, "ba7816bf8f01cfea") == 0,
-              "sha256(\"abc\") starts ba7816bf8f01cfea", std::string(d.hex));
-        check(d.size == 3, "its size is reported as 3", std::to_string(d.size));
+    const auto write_then_hash = [](const std::wstring& file, const char* bytes,
+                                    std::size_t count) {
+        Attempt out;
+        for (int attempt = 1; attempt <= 8; ++attempt) {
+            out.tries = attempt;
+            out.wrote = false;
+            HANDLE f = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD put = 0;
+                out.wrote = WriteFile(f, bytes, static_cast<DWORD>(count), &put, nullptr) != 0 &&
+                            put == static_cast<DWORD>(count);
+                CloseHandle(f);
+            }
+            out.digest = dsh::platform::file_sha256_prefix(file.c_str());
+            if (out.digest.ok) return out;
+            if (std::strncmp(out.digest.error, "CreateFile", 10) != 0) return out;
+            ::Sleep(40);
+        }
+        return out;
+    };
+
+    {
+        const Attempt a = write_then_hash(path, "abc", 3);
+        check(a.wrote, "a three-byte file was written",
+              a.tries > 1 ? ("after " + std::to_string(a.tries) + " attempt(s)") : std::string());
+        check(a.digest.ok, "the three-byte file hashes", std::string(a.digest.error));
+        check(std::strcmp(a.digest.hex, "ba7816bf8f01cfea") == 0,
+              "sha256(\"abc\") starts ba7816bf8f01cfea", std::string(a.digest.hex));
+        check(a.digest.size == 3, "its size is reported as 3", std::to_string(a.digest.size));
+        if (a.tries > 1) {
+            std::printf(" [note] the file was written, then unreadable, %d time(s) -- something held "
+                        "it between the write and the open (a scanner, most likely); the retry is what "
+                        "keeps this section from failing on a healthy machine\n",
+                        a.tries - 1);
+        }
     }
 
     {
-
-        HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f != INVALID_HANDLE_VALUE) {
-            CloseHandle(f);
-        }
-        const auto d = dsh::platform::file_sha256_prefix(path.c_str());
-        check(d.ok, "an empty file hashes", std::string(d.error));
-        check(std::strcmp(d.hex, "e3b0c44298fc1c14") == 0,
-              "sha256(\"\") starts e3b0c44298fc1c14", std::string(d.hex));
-        check(d.size == 0, "its size is reported as 0", std::to_string(d.size));
+        const Attempt a = write_then_hash(path, "", 0);
+        check(a.digest.ok, "an empty file hashes", std::string(a.digest.error));
+        check(std::strcmp(a.digest.hex, "e3b0c44298fc1c14") == 0,
+              "sha256(\"\") starts e3b0c44298fc1c14", std::string(a.digest.hex));
+        check(a.digest.size == 0, "its size is reported as 0", std::to_string(a.digest.size));
     }
 
     DeleteFileW(path.c_str());
@@ -5274,13 +4974,99 @@ void test_render_proxy_scan() {
     SyntheticMemory::set_active(nullptr);
 }
 
+void test_peer_slots() {
+    section("the peer table: a timed-out player's slot comes back to the next joiner (v686)");
+
+    dsh::net::SessionConfig cfg;
+    cfg.maxPlayers = 4;
+    cfg.playerName = "host";
+
+    dsh::net::Session host(cfg);
+    int datagrams = 0;
+    host.set_send_function([&datagrams](const dsh::net::Endpoint&, std::span<const std::uint8_t>) {
+        ++datagrams;
+    });
+    host.become_host(dsh::PeerId{0});
+
+    auto hello_from = [&host](std::uint8_t tag, std::uint64_t nowMs) {
+        dsh::net::PacketHeader h;
+        h.type = dsh::net::MessageType::hello;
+        h.senderPeer = tag;
+        h.sequence = static_cast<std::uint32_t>(nowMs);
+        const char name[] = "player";
+        const std::span<const std::uint8_t> payload(reinterpret_cast<const std::uint8_t*>(name),
+                                                    sizeof(name) - 1);
+        const std::vector<std::uint8_t> bytes = dsh::net::build_packet(h, payload);
+        host.on_datagram(nowMs, ep(tag), std::span<const std::uint8_t>(bytes));
+    };
+
+    std::vector<dsh::net::SessionEvent> events;
+
+    for (std::uint8_t i = 1; i <= 3; ++i) {
+        hello_from(i, 1000);
+        host.update(1000);
+    }
+    host.take_events(events);
+    check(host.peers().size() == 3, "three players hold the three client slots",
+          std::to_string(host.peers().size()));
+    check(host.connected_count() == 3, "and all three are connected",
+          std::to_string(host.connected_count()));
+
+    std::string idList;
+    for (const auto& peer : host.peers()) {
+        if (!idList.empty()) idList += ",";
+        idList += std::to_string(static_cast<unsigned>(peer.id.value));
+    }
+    check(idList == "1,2,3", "their ids are 1, 2 and 3", idList);
+
+    events.clear();
+    hello_from(4, 2000);
+    host.update(2000);
+    host.take_events(events);
+    bool refused = false;
+    for (const auto& ev : events) {
+        if (ev.kind == dsh::net::SessionEventKind::handshakeFailed) refused = true;
+    }
+    check(refused, "a fourth player is REFUSED while all three slots are taken");
+
+    host.update(2000 + 4000);
+    events.clear();
+    host.update(2000 + 4000 + 26000);
+    host.take_events(events);
+    int reaped = 0;
+    for (const auto& ev : events) {
+        if (ev.kind == dsh::net::SessionEventKind::peerLeft) ++reaped;
+    }
+    check(reaped == 3, "each slot-holding peer is reaped with a peerLeft event", std::to_string(reaped));
+    check(host.peers().empty(), "and the table is empty again, the refused entry included",
+          std::to_string(host.peers().size()));
+
+    events.clear();
+    hello_from(5, 40000);
+    host.update(40000);
+    host.take_events(events);
+    bool joined = false;
+    std::uint8_t newId = 0;
+    for (const auto& ev : events) {
+        if (ev.kind == dsh::net::SessionEventKind::peerJoined) {
+            joined = true;
+            newId = ev.peer.value;
+        }
+    }
+    check(joined, "a new player can join after the reaping");
+    check(newId == 1, "and takes the lowest free id again instead of the table being full for good",
+          std::to_string(static_cast<unsigned>(newId)));
+    check(datagrams > 0, "the host answered on the wire", std::to_string(datagrams));
+}
+
 int main() {
     std::printf("dsh-selftest -- offline conformance for dsh-net and dsh-sync\n");
     std::printf("(this binary never touches the game; that is the point of the layer split)\n");
 
     test_quantisation();
     test_interpolator();
-    test_playback_clock();
+    test_playout_clock();
+    test_guarded_call();
     test_tick_grid();
     test_pose_stamp_grid();
     test_packet_envelope();
@@ -5305,7 +5091,6 @@ int main() {
     test_machine_movement_class_chain();
     test_machine_movement_input();
     test_machine_front_weapon();
-    test_observed_watch();
     test_thruster_module_component_walk();
     test_discovery_addresses();
     test_peer_list();
@@ -5314,11 +5099,13 @@ int main() {
     test_health_wire();
     test_player_health_wire();
     test_ammo_spawn_wire();
+    test_ammo_unnamed_pointer();
     test_ammo_copy_damage();
     test_item_wire();
     test_target_model();
     test_render_proxy_scan();
     test_file_digest();
+    test_peer_slots();
 
     std::printf("\n========================================\n");
     std::printf("checks: %d failures: %d\n", g_checks, g_failures);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -27,6 +28,8 @@ void log_write(LogLevel level, const char* file, int line, const char* fmt, ...)
 void log_dump_breadcrumbs();
 
 void log_breadcrumb(const char* file, int line, const char* fmt, ...);
+
+[[nodiscard]] std::size_t log_copy_breadcrumbs(char* out, std::size_t capacity);
 
 }
 

@@ -173,7 +173,7 @@ MachineMovementState movement_state_probe(std::uintptr_t actor, std::uintptr_t d
     }
 
     if (!read_uptr(read, actor + kPawnControllerOffset, s.controller)) {
-        s.note = "the actor's Controller at could not be read";
+        s.note = "the actor's Controller could not be read";
         return s;
     }
 
@@ -186,11 +186,11 @@ MachineMovementState movement_state_probe(std::uintptr_t actor, std::uintptr_t d
     std::uintptr_t viaCharacter = 0;
     std::uintptr_t viaDACharacter = 0;
     if (!read_uptr(read, actor + kCharacterMovementOffset, viaCharacter)) {
-        s.note = "ACharacter::CharacterMovement at could not be read";
+        s.note = "ACharacter::CharacterMovement could not be read";
         return s;
     }
     if (!read_uptr(read, actor + kDACharacterMovementOffset, viaDACharacter)) {
-        s.note = "ADACharacter::DACharacterMovement at could not be read";
+        s.note = "ADACharacter::DACharacterMovement could not be read";
         return s;
     }
 

@@ -86,7 +86,8 @@ struct MachineModuleState {
 [[nodiscard]] MachineModuleState read_machine_modules(std::uintptr_t machineActor);
 
 [[nodiscard]] bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& actorOut,
-                                              std::string& report, std::string& note);
+                                              std::string& report, std::string& note,
+                                              bool& retryableOut);
 
 [[nodiscard]] bool actor_is_doll(std::uintptr_t actor);
 
@@ -105,6 +106,8 @@ struct AmmoSpawnRequest {
 
     std::uint8_t  targetKind = 0;
     std::string   targetName;
+
+    std::uint64_t fireStamp = 0;
 
     float         locationCm[3] = {0.0f, 0.0f, 0.0f};
     float         rotation[3] = {0.0f, 0.0f, 0.0f};
@@ -319,7 +322,7 @@ bool module_call_arrival_notify(std::uintptr_t machine, ModuleArrivalResult& out
 
 int            puppet_destroy_all_hosts();
 
-int            puppet_destroy_actors(const std::vector<std::uintptr_t>& actors);
+int            puppet_destroy_actors(const std::vector<std::uintptr_t>& actors, const char* reason);
 
 struct NetLayerState {
     std::uintptr_t world = 0;

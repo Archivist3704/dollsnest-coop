@@ -70,7 +70,7 @@ bool read_front_weapon(std::uintptr_t machine, std::uintptr_t daMachineClass, Fr
     static_assert(sizeof(triple) == kMachineFrontWeaponSpanBytes,
                   "the three pointers are the whole span this reader asks for");
     if (!read(machine + kMachineFrontWeaponInventoryOffset, triple, sizeof(triple))) {
-        note = "FrontWeaponInventory at (two pointers) and CurrentFrontWeapon at could "
+        note = "FrontWeaponInventory (two pointers) and CurrentFrontWeapon could "
                "not be read as one 0x18-byte span";
         return false;
     }

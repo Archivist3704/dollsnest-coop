@@ -9,7 +9,7 @@
 #include "dsh/common.h"
 #include "dsh/game/appearance_wire.h"
 #include "dsh/sync/interpolator.h"
-#include "dsh/sync/playback_clock.h"
+#include "dsh/sync/playout_clock.h"
 
 namespace dsh::game {
 
@@ -25,17 +25,18 @@ struct PuppetDoll {
 
     bool buildAttempted = false;
     bool built = false;
+    std::uint32_t buildTries = 0;
+    std::uint64_t buildRetryAtMs = 0;
     std::vector<std::uintptr_t> actors;
 
     dsh::sync::PoseInterpolator interp;
     bool interpHave = false;
 
-    dsh::sync::PlaybackClock clock;
+    dsh::sync::PlayoutClock clock;
 
     float latestSampleM[3] = {0.0f, 0.0f, 0.0f};
     bool  latestSampleHave = false;
 
-    std::uint32_t teleportsSeen = 0;
     std::uint64_t lastTeleportLogMs = 0;
 
     float watchHealthLast = -1.0f;

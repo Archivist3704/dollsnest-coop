@@ -56,7 +56,6 @@ void Session::become_host(PeerId myId) {
     role_ = SessionRole::host;
     localId_ = myId;
     peers_.clear();
-    nextPeerSlot_ = 1;
 }
 
 void Session::become_client(PeerId myId, Endpoint hostEndpoint) {
@@ -144,9 +143,6 @@ void Session::note_bytes(Peer& p, std::uint32_t n, std::uint64_t nowMs) {
         p.windowStartMs = nowMs;
     }
     p.bytesThisWindow += n;
-    if (p.bytesThisWindow > p.peakBytesPerWindow) {
-
-    }
     if (p.bytesThisWindow > config_.perClientBytesPerSecond) {
 
         if (p.bytesThisWindow - n <= config_.perClientBytesPerSecond) {
@@ -178,7 +174,7 @@ void Session::send_appearance_to(PeerId to, std::uint32_t sequence,
     send_raw(*p, pkt);
     for (auto& q : peers_) {
         if (q.id == to) {
-            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), q.lastSentMs);
+            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), nowMs_);
             break;
         }
     }
@@ -197,7 +193,7 @@ void Session::send_appearance_ack_to(PeerId to, std::uint32_t sequence,
     send_raw(*p, pkt);
     for (auto& q : peers_) {
         if (q.id == to) {
-            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), q.lastSentMs);
+            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), nowMs_);
             break;
         }
     }
@@ -216,7 +212,7 @@ void Session::send_action_to(PeerId to, std::uint32_t sequence,
     send_raw(*p, pkt);
     for (auto& q : peers_) {
         if (q.id == to) {
-            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), q.lastSentMs);
+            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), nowMs_);
             break;
         }
     }
@@ -235,7 +231,7 @@ void Session::send_ammo_spawn_to(PeerId to, std::uint32_t sequence,
     send_raw(*p, pkt);
     for (auto& q : peers_) {
         if (q.id == to) {
-            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), q.lastSentMs);
+            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), nowMs_);
             break;
         }
     }
@@ -253,7 +249,7 @@ void Session::send_mission_list_request_to(PeerId to, std::uint32_t sequence) {
     send_raw(*p, pkt);
     for (auto& q : peers_) {
         if (q.id == to) {
-            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), q.lastSentMs);
+            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), nowMs_);
             break;
         }
     }
@@ -272,7 +268,7 @@ void Session::send_mission_list_to(PeerId to, std::uint32_t sequence,
     send_raw(*p, pkt);
     for (auto& q : peers_) {
         if (q.id == to) {
-            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), q.lastSentMs);
+            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), nowMs_);
             break;
         }
     }
@@ -308,7 +304,7 @@ void Session::send_state_to(PeerId to, std::uint32_t sequence,
 
     for (auto& q : peers_) {
         if (q.id == to) {
-            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), q.lastSentMs);
+            note_bytes(q, static_cast<std::uint32_t>(pkt.size()), nowMs_);
             break;
         }
     }
@@ -354,13 +350,28 @@ void Session::handle_packet(std::uint64_t nowMs, const Endpoint& from, const Pac
             if (name.empty() || name.size() > 32) name = "client";
 
             if (peer->id == kInvalidPeer) {
-                if (nextPeerSlot_ >= config_.maxPlayers) {
+
+                std::uint8_t freeSlot = 0;
+                for (std::uint8_t candidate = 1; candidate < config_.maxPlayers; ++candidate) {
+                    bool taken = false;
+                    for (const auto& other : peers_) {
+                        if (&other != peer && other.id.value == candidate) {
+                            taken = true;
+                            break;
+                        }
+                    }
+                    if (!taken) {
+                        freeSlot = candidate;
+                        break;
+                    }
+                }
+                if (freeSlot == 0) {
 
                     push_event(SessionEventKind::handshakeFailed, kInvalidPeer, 0,
                                "server full: no peer slot left");
                     return;
                 }
-                peer->id = PeerId{nextPeerSlot_++};
+                peer->id = PeerId{freeSlot};
                 peer->name = name;
                 peer->state = PeerState::connected;
                 push_event(SessionEventKind::peerJoined, peer->id, 0, name);
@@ -439,11 +450,6 @@ void Session::handle_packet(std::uint64_t nowMs, const Endpoint& from, const Pac
             return;
         }
 
-        case MessageType::playerState:
-        case MessageType::playerStateBatch:
-        case MessageType::gameplayEvent:
-
-            return;
 
         default:
             return;
@@ -451,6 +457,7 @@ void Session::handle_packet(std::uint64_t nowMs, const Endpoint& from, const Pac
 }
 
 void Session::update(std::uint64_t nowMs) {
+    nowMs_ = nowMs;
     if (role_ == SessionRole::client) {
         if (handshakeStartMs_ == 0) handshakeStartMs_ = nowMs;
         Peer* host = peers_.empty() ? nullptr : &peers_[0];
@@ -483,12 +490,12 @@ void Session::update(std::uint64_t nowMs) {
             }
 
             if (!p.pingInFlight && (p.clockSamples == 0 ||
-                                    nowMs - p.lastSentMs >= config_.clockSyncIntervalMs)) {
+                                    nowMs - p.clockProbeMs >= config_.clockSyncIntervalMs)) {
                 std::vector<std::uint8_t> probe;
                 write_u64(probe, nowMs);
                 send_control(localId_, p.endpoint, MessageType::pingProbe, nextSequence_++, probe);
                 p.pingInFlight = true;
-                p.pingSentMs = nowMs;
+                p.clockProbeMs = nowMs;
             }
 
             if (nowMs - p.lastHeardMs > config_.disconnectTimeoutMs) {
@@ -510,6 +517,21 @@ void Session::update(std::uint64_t nowMs) {
             p.peakBytesPerWindow = std::max(p.peakBytesPerWindow, p.bytesThisWindow);
             p.bytesThisWindow = 0;
             p.windowStartMs = nowMs;
+        }
+    }
+
+    {
+        constexpr std::uint64_t kPeerReapMs = 25000;
+        for (std::size_t i = peers_.size(); i-- > 0;) {
+            Peer& dead = peers_[i];
+            if (dead.state == PeerState::connected) continue;
+            if (dead.lastHeardMs == 0) continue;
+            if (nowMs - dead.lastHeardMs <= config_.disconnectTimeoutMs + kPeerReapMs) continue;
+            if (dead.id != kInvalidPeer) {
+                push_event(SessionEventKind::peerLeft, dead.id, 0,
+                           "reaped after the timeout (its slot is free again)");
+            }
+            peers_.erase(peers_.begin() + static_cast<std::ptrdiff_t>(i));
         }
     }
 }

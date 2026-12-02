@@ -88,31 +88,24 @@ bool resolve_fname(std::uint32_t index, std::string& out, std::string& note) {
 namespace {
 
 std::uintptr_t pawn_from_controller(std::uintptr_t controller);
+std::uint32_t  world_level_count(std::uintptr_t world);
 
 }
 
 struct FoundObjects {
     std::uintptr_t world = 0;
-    std::string    worldName;
     std::uint32_t  worldCount = 0;
     std::uintptr_t playerController = 0;
     std::string    playerControllerClass;
-    std::uint32_t  controllerCount = 0;
     std::uint32_t  pawnCount = 0;
     std::uint32_t  scanned = 0;
-    bool           controllerIsGameClass = false;
     int            controllerScore = 0;
-    bool           controllerHasPawn = false;
-
-    std::vector<std::string> worldSamples;
-
     std::vector<std::uintptr_t> worldAddresses;
 
     std::uintptr_t engine = 0;
 
     bool hasIpNetDriverClass = false;
     bool hasSteamNetDriverClass = false;
-    std::uintptr_t liveWorld = 0;
 
     std::vector<std::uintptr_t> netDrivers;
     std::vector<std::uintptr_t> pendingNetGames;
@@ -199,11 +192,6 @@ FoundObjects find_named_objects() {
                                   level >= 0x10000;
             if (!isCdo && hasLevel && found.world == 0) {
                 found.world = objAddr;
-                found.worldName = objName;
-            }
-            if (found.worldSamples.size() < 6) {
-                found.worldSamples.push_back(objName + (hasLevel ? " [has level]" : " [no level]") +
-                                             (isCdo ? " (CDO)" : ""));
             }
         }
 
@@ -223,13 +211,7 @@ FoundObjects find_named_objects() {
 
             found.pendingNetGames.push_back(objAddr);
         }
-        if (className == "World" && !isCdo && found.liveWorld == 0) {
-            std::uint64_t level = 0;
-            if (try_read_u64(objAddr + world_offsets::kPersistentLevel, level) && level >= 0x10000) {
-                found.liveWorld = objAddr;
-            }
-        }
-        if (className.find("PlayerController") != std::string::npos) {            ++found.controllerCount;
+        if (className.find("PlayerController") != std::string::npos) {
 
             const bool gameClass = className.rfind("DA", 0) == 0;
             const bool hasPawn = !isCdo && pawn_from_controller(objAddr) != 0;
@@ -238,9 +220,7 @@ FoundObjects find_named_objects() {
             if (!isCdo && better) {
                 found.playerController = objAddr;
                 found.playerControllerClass = className;
-                found.controllerIsGameClass = gameClass;
                 found.controllerScore = score;
-                found.controllerHasPawn = hasPawn;
             }
         }
 
@@ -423,9 +403,9 @@ NetDriverDefinitionSurvey survey_net_driver_definitions() {
     const FoundObjects found = find_named_objects();
     s.engine = found.engine;
 
-    if (found.liveWorld != 0) {
+    if (found.world != 0) {
         std::uint64_t gameMode = 0;
-        if (try_read_u64(found.liveWorld + world_offsets::kAuthorityGameMode, gameMode) && gameMode >= 0x10000) {
+        if (try_read_u64(found.world + world_offsets::kAuthorityGameMode, gameMode) && gameMode >= 0x10000) {
             s.gameMode = static_cast<std::uintptr_t>(gameMode);
             std::uint32_t word = 0;
             if (try_read_u32(s.gameMode + 0x02A8, word)) {
@@ -443,7 +423,7 @@ NetDriverDefinitionSurvey survey_net_driver_definitions() {
     std::uint64_t data = 0;
     std::uint32_t num = 0;
     if (!try_read_u64(s.engine + 0x0BF8, data) || !try_read_u32(s.engine + 0x0BF8 + 8, num)) {
-        s.note = "UEngine::NetDriverDefinitions at could not be read";
+        s.note = "UEngine::NetDriverDefinitions could not be read";
         return s;
     }
     s.count = num;
@@ -519,7 +499,7 @@ DriverElement find_game_net_driver() {
     std::uint64_t data = 0;
     std::uint32_t num = 0;
     if (!try_read_u64(found.engine + 0x0BF8, data) || !try_read_u32(found.engine + 0x0BF8 + 8, num)) {
-        e.note = "UEngine::NetDriverDefinitions at could not be read";
+    e.note = "UEngine::NetDriverDefinitions could not be read";
         return e;
     }
     if (num == 0 || data < 0x10000 || num > 64) {
@@ -639,6 +619,7 @@ std::uintptr_t pawn_from_controller(std::uintptr_t controller) {
 }
 
 std::shared_ptr<const FoundObjects> find_named_objects_cached() {
+    DSH_TIME_WALK("find_named_objects_cached");
     NamedObjectsCache& c = named_objects_cache();
     const std::uint64_t now = GetTickCount64();
     std::shared_ptr<const FoundObjects> snapshot;
@@ -674,12 +655,6 @@ std::shared_ptr<const FoundObjects> find_named_objects_cached() {
 
 LiveObjects find_live_objects() {
 
-    static thread_local bool s_threadProbe = false;
-    if (!s_threadProbe) {
-        s_threadProbe = true;
-        DSH_INFO("thread-probe: find_live_objects from thread %u",
-                 static_cast<unsigned>(GetCurrentThreadId()));
-    }
 
     const std::shared_ptr<const FoundObjects> f = find_named_objects_cached();
     LiveObjects o;
@@ -688,19 +663,130 @@ LiveObjects find_live_objects() {
 
     o.pawn = pawn_from_controller(o.playerController);
     o.worldObjectCount = f->worldCount;
-    if (o.world != 0) {
+
+    bool worldFromPawn = false;
+    if (o.pawn >= 0x10000) {
+        std::uint64_t pawnLevel = 0;
+        std::uint64_t pawnWorld = 0;
+        if (try_read_u64(o.pawn + offsets::kUObjectOuterOffset, pawnLevel) && pawnLevel >= 0x10000 &&
+            try_read_u64(static_cast<std::uintptr_t>(pawnLevel) + offsets::kUObjectOuterOffset, pawnWorld) &&
+            pawnWorld >= 0x10000) {
+            o.world = static_cast<std::uintptr_t>(pawnWorld);
+            o.level = static_cast<std::uintptr_t>(pawnLevel);
+            worldFromPawn = true;
+        }
+    }
+    if (o.world != 0 && o.level == 0) {
         std::uint64_t level = 0;
         if (try_read_u64(o.world + world_offsets::kPersistentLevel, level) && level >= 0x10000) {
             o.level = static_cast<std::uintptr_t>(level);
         }
+    }
+    if (!worldFromPawn && o.world != 0 && o.level == 0 && world_level_count(o.world) == 0) {
+        o.world = 0;
     }
     return o;
 }
 
 std::uintptr_t live_world_address() {
 
-    const std::shared_ptr<const FoundObjects> f = find_named_objects_cached();
-    return f ? f->world : 0;
+    return find_live_objects().world;
+}
+
+namespace {
+
+std::uint32_t world_level_count(std::uintptr_t world) {
+    if (world < 0x10000) return 0;
+    std::uint64_t raw = 0;
+    if (!try_read_u64(world + world_offsets::kLevels + 8, raw)) return 0;
+    return static_cast<std::uint32_t>(raw & 0xFFFFFFFFull);
+}
+
+std::uintptr_t world_pointer_field(std::uintptr_t world, std::uint32_t offset) {
+    std::uint64_t value = 0;
+    if (world < 0x10000 || !try_read_u64(world + offset, value)) return 0;
+    return static_cast<std::uintptr_t>(value);
+}
+
+std::uintptr_t pawn_world_of(std::uintptr_t pawn) {
+    if (pawn < 0x10000) return 0;
+    std::uint64_t level = 0;
+    std::uint64_t world = 0;
+    if (!try_read_u64(pawn + offsets::kUObjectOuterOffset, level) || level < 0x10000) return 0;
+    if (!try_read_u64(static_cast<std::uintptr_t>(level) + offsets::kUObjectOuterOffset, world) ||
+        world < 0x10000) {
+        return 0;
+    }
+    return static_cast<std::uintptr_t>(world);
+}
+
+std::string spawn_world_hex(std::uintptr_t value, const char* whenZero) {
+    if (value < 0x10000) return whenZero;
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llX", static_cast<unsigned long long>(value));
+    return buf;
+}
+
+std::string describe_spawn_world(std::uintptr_t world, std::uint32_t levelCount) {
+    if (world < 0x10000) return std::string("nothing");
+    std::string text = spawn_world_hex(world, "nothing") + " '" + object_name_of(world) + "'";
+    text += ", PersistentLevel " +
+            spawn_world_hex(world_pointer_field(world, world_offsets::kPersistentLevel), "null");
+    text += ", Levels.Num=" + std::to_string(levelCount);
+    text += ", GameState " + spawn_world_hex(world_pointer_field(world, world_offsets::kGameState), "null");
+    text += ", OwningGameInstance " +
+            spawn_world_hex(world_pointer_field(world, world_offsets::kOwningGameInstance), "null");
+    return text;
+}
+
+}
+
+SpawnWorld resolve_spawn_world() {
+    SpawnWorld out;
+    const LiveObjects live = find_live_objects();
+    out.cachedWorld = live.world;
+    out.cachedLevelCount = world_level_count(out.cachedWorld);
+
+    out.pawnWorld = pawn_world_of(pawn_from_controller(live.playerController));
+    if (out.pawnWorld >= 0x10000) out.pawnLevelCount = world_level_count(out.pawnWorld);
+
+    if (out.pawnWorld >= 0x10000 && out.pawnLevelCount > 0) {
+        out.world = out.pawnWorld;
+        out.valid = true;
+    } else if (out.cachedWorld >= 0x10000 && out.cachedLevelCount > 0) {
+        out.world = out.cachedWorld;
+        out.valid = true;
+    }
+
+    const std::string pawnText = describe_spawn_world(out.pawnWorld, out.pawnLevelCount);
+    const std::string cachedText = describe_spawn_world(out.cachedWorld, out.cachedLevelCount);
+    if (!out.valid) {
+        out.note = "there is NO usable world to spawn into: the local pawn's world is " + pawnText +
+                   ", and the world the cached scan names is " + cachedText +
+                   ". A world with no level cannot take an actor, which is the shape the engine faulted "
+                   "on in 700-1 (and, with rdi naming the world, in 699-2), so nothing was spawned and "
+                   "nothing was sent to the engine";
+        return out;
+    }
+    if (out.world == out.pawnWorld) {
+        out.note = "the world to spawn into is " + pawnText + " -- the local pawn's own world";
+    } else {
+        out.note = "the world to spawn into is " + cachedText +
+                   " -- the cached scan's world, because the local pawn's world was not usable: " + pawnText;
+    }
+    return out;
+}
+
+std::uintptr_t player_world() {
+    static std::uintptr_t s_last = 0;
+    const LiveObjects live = find_live_objects();
+    const std::uintptr_t pawnWorld = pawn_world_of(pawn_from_controller(live.playerController));
+    if (pawnWorld >= 0x10000) {
+        s_last = pawnWorld;
+        return pawnWorld;
+    }
+    if (s_last >= 0x10000) return s_last;
+    return live.world;
 }
 
 LiveObjects rescan_live_objects() {

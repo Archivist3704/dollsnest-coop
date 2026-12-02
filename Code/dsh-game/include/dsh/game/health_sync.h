@@ -34,22 +34,6 @@ struct HealthApplyResult {
 [[nodiscard]] std::vector<HealthEntry> client_collect_damage_reports(std::uint32_t firstSequence,
                                                                    std::string& note);
 
-struct DamageEventHit {
-    std::uintptr_t actor = 0;
-    float          effectiveKinetic = 0.0f;
-    float          effectiveThermal = 0.0f;
-    std::uint64_t  ms = 0;
-};
-
-void note_damage_event(std::uintptr_t actor, const float params[5], std::uint64_t ms);
-
-struct DamageEventStats {
-    std::uint64_t recorded = 0;
-    std::uint64_t dropped = 0;
-    std::uint64_t drained = 0;
-};
-[[nodiscard]] DamageEventStats damage_event_stats();
-
 struct ActionEdge {
     std::uint32_t action = 0;
     std::uint32_t module = 0;
@@ -76,7 +60,6 @@ void set_death_functions(std::uintptr_t multicastOnDeath, std::uintptr_t receive
 [[nodiscard]] std::uintptr_t death_receive_function();
 void note_death(std::uintptr_t actor, std::uint64_t ms, bool multicast);
 [[nodiscard]] bool take_death(DeathNote& out);
-[[nodiscard]] std::uint64_t deaths_dropped();
 
 enum class CheckpointSignal : std::uint8_t {
     none = 0,
@@ -107,9 +90,6 @@ void set_puppet_owners(const std::uintptr_t* actors, std::size_t count);
 
 void set_action_replay_in_flight(bool inFlight);
 [[nodiscard]] bool action_replay_in_flight();
-
-void set_action_capture_enabled(bool enabled);
-[[nodiscard]] bool action_capture_enabled();
 
 struct HealthReportResult {
     std::uint32_t received = 0;

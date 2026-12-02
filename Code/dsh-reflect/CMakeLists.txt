@@ -20,9 +20,9 @@ target_link_libraries(dsh-reflect PUBLIC dsh::platform)
 
 target_link_libraries(dsh-reflect PRIVATE psapi)
 
-if(DSH_HAVE_LAYOUT)
-    target_compile_definitions(dsh-reflect PUBLIC DSH_HAVE_LAYOUT=1)
-    target_include_directories(dsh-reflect PUBLIC "${DSH_LAYOUT_DIR}")
+if(DSH_HAVE_SDK)
+    target_compile_definitions(dsh-reflect PUBLIC DSH_HAVE_SDK=1)
+    target_include_directories(dsh-reflect PUBLIC "${DSH_SDK_DIR}")
 else()
-    target_compile_definitions(dsh-reflect PUBLIC DSH_HAVE_LAYOUT=0)
+    target_compile_definitions(dsh-reflect PUBLIC DSH_HAVE_SDK=0)
 endif()

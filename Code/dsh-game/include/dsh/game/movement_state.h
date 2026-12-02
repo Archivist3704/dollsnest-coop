@@ -8,6 +8,9 @@ namespace dsh::game {
 
 inline constexpr std::uintptr_t kCharacterMovementOffset    = 0x0288;
 inline constexpr std::uintptr_t kDACharacterMovementOffset  = 0x06D0;
+inline constexpr std::uintptr_t kDerivedMovementSpanBegin   = 0x0AF0;
+inline constexpr std::uintptr_t kDerivedMovementSpanEnd     = 0x0B40;
+inline constexpr const char*    kDerivedMovementApiClass    = "DACharacterMovementComponent";
 
 inline constexpr std::uintptr_t kMovementVelocityOffset     = 0x00C4;
 

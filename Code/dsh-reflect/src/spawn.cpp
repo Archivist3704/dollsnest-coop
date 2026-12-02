@@ -3,6 +3,7 @@
 
 #include "dsh/platform/hook.h"
 #include "dsh/platform/log.h"
+#include "dsh/platform/guard.h"
 #include "dsh/reflect/reflection.h"
 #include "dsh/reflect/scanner.h"
 #include "dsh/reflect/offsets.h"
@@ -258,11 +259,200 @@ bool find_uclass(const char* className, NamedObject& out) {
 
 using ProcessEventFn = void (*)(void* self, void* function, void* params);
 
+namespace {
+
+struct ProcessEventCall {
+    ProcessEventFn fn = nullptr;
+    void*          self = nullptr;
+    void*          function = nullptr;
+    void*          frame = nullptr;
+};
+
+void call_process_event(void* context) {
+    const auto* call = static_cast<const ProcessEventCall*>(context);
+    call->fn(call->self, call->function, call->frame);
+}
+
+bool process_event_guarded(ProcessEventFn fn, void* self, void* function, void* frame) {
+    ProcessEventCall call;
+    call.fn = fn;
+    call.self = self;
+    call.function = function;
+    call.frame = frame;
+    return dsh::platform::guarded_call(&call_process_event, &call);
+}
+
+std::string process_event_fault_text(const char* what, const std::string& className) {
+    const dsh::platform::GuardedCallFault fault = dsh::platform::guarded_call_fault();
+    char buffer[512];
+    std::snprintf(buffer, sizeof(buffer),
+                  "%s FAULTED inside the engine: exception 0x%08lX at 0x%llX, address 0x%llX. It was "
+                  "CAUGHT, so the process survives, and the class '%s' produced no puppet this time",
+                  what, fault.code, fault.instruction, fault.address, className.c_str());
+    std::string text(buffer);
+
+    char registers[384];
+    std::snprintf(registers, sizeof(registers),
+                  "; registers at the fault: rip=0x%llX rsp=0x%llX rdi=0x%llX rsi=0x%llX rax=0x%llX "
+                  "rbx=0x%llX rcx=0x%llX rdx=0x%llX rbp=0x%llX",
+                  fault.rip, fault.rsp, fault.rdi, fault.rsi, fault.rax, fault.rbx, fault.rcx, fault.rdx,
+                  fault.rbp);
+    text += registers;
+
+    if (fault.rdi >= 0x10000) {
+        std::string why;
+        const std::uintptr_t asker = static_cast<std::uintptr_t>(fault.rdi);
+        if (object_is_still_registered(asker, why)) {
+            text += "; rdi at the fault is a LIVE object of class '" + object_class_name(asker) + "'";
+            std::uint64_t vtable = 0;
+            if (dsh::reflect::read_process_bytes(asker, &vtable, sizeof(vtable)) && vtable >= 0x10000) {
+                std::uint64_t slot = 0;
+                (void)dsh::reflect::read_process_bytes(static_cast<std::uintptr_t>(vtable) + 0x160, &slot,
+                                                       sizeof(slot));
+                char tail[224];
+                std::snprintf(tail, sizeof(tail),
+                              " (its vtable is 0x%llX, and slot 44 -- [vtable+0x160], the one that returned "
+                              "the null -- is 0x%llX)",
+                              static_cast<unsigned long long>(vtable),
+                              static_cast<unsigned long long>(slot));
+                text += tail;
+            }
+            text += ", and the dump's instruction is 'mov rax,[rdi] / call [rax+0x160] / "
+                    "movzx ecx,[rax+0x10C]', so that virtual on this object is what returned the null";
+        } else {
+            text += "; rdi at the fault is NOT a live object (" + why + ")";
+        }
+    }
+    return text;
+}
+
+void log_one_line_per_string(const char* prefix, const std::string& text) {
+    std::string current;
+    for (const char c : text) {
+        if (c == '\n') {
+            DSH_WARN("%s%s", prefix, current.c_str());
+            current.clear();
+            continue;
+        }
+        current.push_back(c);
+    }
+    if (!current.empty()) DSH_WARN("%s%s", prefix, current.c_str());
+}
+
+std::string engine_fault_window_text(std::uintptr_t rip, const char* callName, std::uintptr_t world,
+                                     std::uintptr_t machineClass, std::uintptr_t deferredActor) {
+    std::string text;
+    const std::uintptr_t base = main_module_base();
+    {
+        char line[288];
+        std::snprintf(line, sizeof(line),
+                      "%s: rip 0x%llX is main module +0x%llX (base 0x%llX) -- the 0x100 byte(s) on each "
+                      "side of it follow, so the code around the fault can be read out of the log "
+                      "without a dump",
+                      callName, static_cast<unsigned long long>(rip),
+                      static_cast<unsigned long long>((base != 0 && rip >= base) ? rip - base : 0),
+                      static_cast<unsigned long long>(base));
+        text += line;
+    }
+    if (rip >= 0x200) {
+        constexpr std::size_t kBefore = 0x100;
+        constexpr std::size_t kAfter = 0x100;
+        const std::uintptr_t start = rip - kBefore;
+        std::vector<std::uint8_t> bytes(kBefore + kAfter, 0);
+        if (read_process_bytes(start, bytes.data(), bytes.size())) {
+            for (std::size_t row = 0; row < bytes.size(); row += 16) {
+                std::string hex;
+                for (std::size_t k = 0; k < 16 && row + k < bytes.size(); ++k) {
+                    char one[8];
+                    std::snprintf(one, sizeof(one), "%02X ", static_cast<unsigned>(bytes[row + k]));
+                    hex += one;
+                }
+                char head[48];
+                std::snprintf(head, sizeof(head), "  %+5ld  ",
+                              static_cast<long>(static_cast<std::intptr_t>((start + row) - rip)));
+                text += "\n";
+                text += head;
+                text += hex;
+            }
+        } else {
+            text += "\nthe code around the fault could NOT be read";
+        }
+    } else {
+        text += "\nthe fault carries no usable rip";
+    }
+
+    struct WorldField {
+        const char*    name;
+        std::uintptr_t offset;
+    };
+    const WorldField fields[] = {
+        {"PersistentLevel(+0x30)", 0x0030},
+        {"GameState(+0x120)", 0x0120},
+        {"Levels.Data(+0x138)", 0x0138},
+        {"OwningGameInstance(+0x180)", 0x0180},
+    };
+    {
+        std::string line = "\nworld " + hex_ptr(world);
+        std::string why;
+        line += object_is_still_registered(world, why)
+                    ? (" is a live '" + object_class_name(world) + "'")
+                    : (" is NOT a live object (" + why + ")");
+        for (const WorldField& field : fields) {
+            std::uint64_t value = 0;
+            char one[96];
+            if (read_process_bytes(world + field.offset, &value, sizeof(value))) {
+                std::snprintf(one, sizeof(one), " %s=0x%llX", field.name,
+                              static_cast<unsigned long long>(value));
+            } else {
+                std::snprintf(one, sizeof(one), " %s=UNREADABLE", field.name);
+            }
+            line += one;
+        }
+        std::uint32_t count = 0;
+        std::uint32_t maximum = 0;
+        if (read_process_bytes(world + 0x0138 + 8, &count, sizeof(count)) &&
+            read_process_bytes(world + 0x0138 + 12, &maximum, sizeof(maximum))) {
+            char one[64];
+            std::snprintf(one, sizeof(one), " Levels.Num=%u Max=%u", count, maximum);
+            line += one;
+        }
+        text += line;
+    }
+    {
+        std::string why;
+        std::string line = "\nthe class handed to BeginDeferredActorSpawnFromClass: " + hex_ptr(machineClass);
+        if (machineClass >= 0x10000) {
+            line += object_is_still_registered(machineClass, why)
+                        ? (" is a live '" + object_name_of(machineClass) + "'")
+                        : (" is NOT a live object (" + why + ")");
+        }
+        if (deferredActor >= 0x10000) {
+            line += "; the deferred actor " + hex_ptr(deferredActor) +
+                    (object_is_still_registered(deferredActor, why)
+                         ? (" is a live '" + object_class_name(deferredActor) + "'")
+                         : (" is NOT a live object (" + why + ")"));
+        }
+        text += line;
+    }
+    return text;
+}
+
+void log_engine_fault_window(const char* callName, std::uintptr_t world, std::uintptr_t machineClass,
+                             std::uintptr_t deferredActor) {
+    const dsh::platform::GuardedCallFault fault = dsh::platform::guarded_call_fault();
+    log_one_line_per_string(
+        "fault window: ",
+        engine_fault_window_text(static_cast<std::uintptr_t>(fault.rip), callName, world, machineClass,
+                                 deferredActor));
+}
+
+}
+
 struct ProcessEventResolution {
     bool           usable = false;
     std::uintptr_t address = 0;
     std::uintptr_t vtableSlot = 0;
-    std::uintptr_t headerAddress = 0;
+    std::uintptr_t sdkAddress = 0;
     std::string    note;
 };
 
@@ -270,19 +460,17 @@ ProcessEventResolution resolve_process_event(std::uintptr_t anyObject) {
     using namespace offsets;
     ProcessEventResolution r;
 
-    static std::mutex      s_mutex;
-    static std::uintptr_t  s_address = 0;
-    static int             s_loggedVerdict = 0;
-    {
-        const std::lock_guard<std::mutex> lock(s_mutex);
-        if (s_address != 0) {
-            r.headerAddress = s_address;
-            r.vtableSlot = s_address;
-            r.address = s_address;
-            r.usable = true;
-            r.note = "settled earlier in this process (the the expected RVA and the live vtable slot agree)";
-            return r;
-        }
+    static std::mutex                  s_mutex;
+    static std::atomic<std::uintptr_t> s_address{0};
+    static std::atomic<int>            s_loggedVerdict{0};
+    const std::uintptr_t settled = s_address.load(std::memory_order_acquire);
+    if (settled != 0) {
+        r.sdkAddress = settled;
+        r.vtableSlot = settled;
+        r.address = settled;
+        r.usable = true;
+        r.note = "settled";
+        return r;
     }
 
     const ModuleInfo exe = main_module();
@@ -290,7 +478,7 @@ ProcessEventResolution resolve_process_event(std::uintptr_t anyObject) {
         r.note = "no main module";
         return r;
     }
-    r.headerAddress = exe.base + static_cast<std::uintptr_t>(kProcessEvent);
+    r.sdkAddress = exe.base + static_cast<std::uintptr_t>(kProcessEvent);
 
     if (anyObject >= 0x10000) {
         std::uint64_t vtable = 0;
@@ -305,16 +493,16 @@ ProcessEventResolution resolve_process_event(std::uintptr_t anyObject) {
 
     if (r.vtableSlot == 0) {
         r.note = "could not read the live vtable slot; refusing to hook on one source alone";
-    } else if (r.vtableSlot != r.headerAddress) {
+    } else if (r.vtableSlot != r.sdkAddress) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
                       "the expected RVA and the live vtable DISAGREE (0x%llX vs 0x%llX) -- the recorded address is stale for "
                       "this executable; NOT hooking",
-                      static_cast<unsigned long long>(r.headerAddress),
+                      static_cast<unsigned long long>(r.sdkAddress),
                       static_cast<unsigned long long>(r.vtableSlot));
         r.note = buf;
     } else {
-        r.address = r.headerAddress;
+        r.address = r.sdkAddress;
         r.usable = true;
         r.note = "the expected RVA and the live vtable slot agree";
     }
@@ -324,15 +512,15 @@ ProcessEventResolution resolve_process_event(std::uintptr_t anyObject) {
         bool logNow = false;
         {
             const std::lock_guard<std::mutex> lock(s_mutex);
-            if (s_loggedVerdict != verdict) {
-                s_loggedVerdict = verdict;
+            if (s_loggedVerdict.load(std::memory_order_relaxed) != verdict) {
+                s_loggedVerdict.store(verdict, std::memory_order_relaxed);
                 logNow = true;
             }
-            if (r.usable) s_address = r.address;
+            if (r.usable) s_address.store(r.address, std::memory_order_release);
         }
         if (logNow) {
             DSH_INFO("processevent: expected RVA 0x%X -> 0x%llX; live vtable[0x%X] -> 0x%llX%s", kProcessEvent,
-                     static_cast<unsigned long long>(r.headerAddress), kProcessEventIdx,
+                     static_cast<unsigned long long>(r.sdkAddress), kProcessEventIdx,
                      static_cast<unsigned long long>(r.vtableSlot),
                      r.usable ? " (they agree; this is the only line this check prints until the verdict "
                                 "changes)"
@@ -385,6 +573,14 @@ bool stance_call_rep_notify(std::uintptr_t actor, std::uint8_t oldStance, std::s
     if (actor < 0x10000) {
         note = "no actor to hand the stance change to";
         return false;
+    }
+    {
+        std::string whyNot;
+        if (!object_is_still_registered(actor, whyNot)) {
+            note = "the actor is NOT a live object (" + whyNot + "), so the stance notification was NOT "
+                   "called";
+            return false;
+        }
     }
 
     static std::uintptr_t s_onRep = 0;
@@ -556,6 +752,13 @@ bool character_call_set_sprint(std::uintptr_t actor, bool sprint, std::string& n
         note = "there is no puppet to call SetSprint on (the pointer is implausible)";
         return false;
     }
+    {
+        std::string whyNot;
+        if (!object_is_still_registered(actor, whyNot)) {
+            note = "the puppet is NOT a live object (" + whyNot + "), so SetSprint was NOT called";
+            return false;
+        }
+    }
 
     static std::uintptr_t s_fn = 0;
     static ProcessEventFn s_pe = nullptr;
@@ -694,7 +897,7 @@ bool character_apply_sprint_effect(std::uintptr_t actor, std::uint64_t& handleOu
         return false;
     }
     if (!is_ability_system(abilitySystem)) {
-        note = "the pointer at does not lead to an AbilitySystemComponent (its class chain has "
+        note = "the pointer does not lead to an AbilitySystemComponent (its class chain has "
                "no such name), so BP_ApplyGameplayEffectToSelf was NOT called on it";
         return false;
     }
@@ -811,7 +1014,7 @@ bool character_remove_sprint_effect(std::uintptr_t actor, std::uint64_t handle, 
         return false;
     }
     if (!is_ability_system(abilitySystem)) {
-        note = "the pointer at does not lead to an AbilitySystemComponent, so "
+        note = "the pointer does not lead to an AbilitySystemComponent, so "
                "RemoveActiveGameplayEffect was NOT called on it";
         return false;
     }
@@ -904,7 +1107,7 @@ bool character_call_sprint_ability(std::uintptr_t actor, std::string& note) {
         return false;
     }
     if (!is_ability_system(abilitySystem)) {
-        note = "the pointer at does not lead to an AbilitySystemComponent, so "
+        note = "the pointer does not lead to an AbilitySystemComponent, so "
                "TryActivateAbilityByClass was NOT called on it";
         return false;
     }
@@ -1193,6 +1396,14 @@ bool module_call_arrival_notify(std::uintptr_t machine, ModuleArrivalResult& out
         out.note = "there is no machine actor to hand the module arrival to (the pointer is implausible)";
         return false;
     }
+    {
+        std::string whyNot;
+        if (!object_is_still_registered(machine, whyNot)) {
+            out.note = "the machine actor is NOT a live object (" + whyNot +
+                       "), so NONE of the module OnRep notifications was called";
+            return false;
+        }
+    }
 
     const char* const* const kSlots = module_names_rep_notify_slots();
 
@@ -1250,6 +1461,14 @@ bool machine_call_equip_front_weapon(std::uintptr_t machine, std::uintptr_t newF
     if (machine < 0x10000) {
         note = "there is no machine to call EquipFrontWeapon on (the pointer is implausible)";
         return false;
+    }
+    {
+        std::string whyNot;
+        if (!object_is_still_registered(machine, whyNot)) {
+            note = "the machine is NOT a live object (" + whyNot +
+                   "), so EquipFrontWeapon was NOT called";
+            return false;
+        }
     }
     if (newFrontWeapon < 0x10000) {
 
@@ -1327,13 +1546,6 @@ std::uintptr_t resolve_uclass_address_uncached(const char* className) {
 }
 
 std::string object_class_name(std::uintptr_t obj) {
-
-    static thread_local bool s_threadProbe = false;
-    if (!s_threadProbe) {
-        s_threadProbe = true;
-        DSH_INFO("thread-probe: object_class_name from thread %u",
-                 static_cast<unsigned>(GetCurrentThreadId()));
-    }
     return class_name_of(obj);
 }
 
@@ -1393,6 +1605,15 @@ bool reflect_invoke_function(std::uintptr_t self, const FunctionRef& fn, void* p
         note = fn.note.empty() ? std::string("the function was never resolved, so nothing was called")
                                : fn.note;
         return false;
+    }
+    {
+        std::string whyNot;
+        if (!object_is_still_registered(self, whyNot)) {
+            note = "the object is NOT live (" + whyNot +
+                   "), so the call was NOT made -- every function that reaches the engine from this "
+                   "side goes through here, which is why the check is here and not at each caller";
+            return false;
+        }
     }
     reinterpret_cast<ProcessEventFn>(fn.processEvent)(reinterpret_cast<void*>(self),
                                                       reinterpret_cast<void*>(fn.function), params);
@@ -1701,12 +1922,12 @@ bool capture_doll_customize(std::uintptr_t machineOrDollActor, DollCustomize& ou
     }
 
     if (!try_read_bytes(dollActor + 0x1338, out.coloring, kColoringBytes)) {
-        note = "FDAHumanoidColoringData at could not be read";
+        note = "FDAHumanoidColoringData could not be read";
         out = DollCustomize{};
         return false;
     }
     if (!try_read_bytes(dollActor + 0x1408, out.figure, kFigureBytes)) {
-        note = "FDAHumanoidFigureData at could not be read";
+        note = "FDAHumanoidFigureData could not be read";
         out = DollCustomize{};
         return false;
     }
@@ -1804,7 +2025,7 @@ bool capture_machine_loadout(std::uintptr_t machineActor, MachineLoadout& out, s
 
     std::uint64_t classValue = 0;
     if (!try_read_u64(machineActor + kUObjectClassOffset, classValue) || classValue < 0x10000) {
-        note = "the machine actor's class pointer at could not be read";
+        note = "the machine actor's class pointer could not be read";
         return false;
     }
     const auto machineClass = static_cast<std::uintptr_t>(classValue);
@@ -1822,7 +2043,7 @@ bool capture_machine_loadout(std::uintptr_t machineActor, MachineLoadout& out, s
     }
 
     if (!try_read_bytes(machineActor + kMachineTriggerDataOffset, out.trigger, sizeof(out.trigger))) {
-        note = "FDATriggerData at could not be read";
+        note = "FDATriggerData could not be read";
         return false;
     }
 
@@ -1940,10 +2161,62 @@ bool capture_machine_loadout(std::uintptr_t machineActor, MachineLoadout& out, s
     return true;
 }
 
+namespace {
+
+enum class BuildBisect { full, noWrites, slotsOnly, customizeOnly, coloursOnly };
+
+std::wstring dsh_module_directory() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&dsh_module_directory), &self)) {
+        return {};
+    }
+    wchar_t path[MAX_PATH] = {};
+    const DWORD written = GetModuleFileNameW(self, path, MAX_PATH);
+    if (written == 0 || written >= MAX_PATH) return {};
+    const std::wstring all(path, written);
+    const std::size_t slash = all.find_last_of(L'\\');
+    return slash == std::wstring::npos ? std::wstring{} : all.substr(0, slash + 1);
+}
+
+BuildBisect build_bisect_mode() {
+    const std::wstring dir = dsh_module_directory();
+    if (dir.empty()) return BuildBisect::full;
+    const std::wstring path = dir + L"dsh-build-bisect.txt";
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return BuildBisect::full;
+    char buffer[8] = {};
+    DWORD got = 0;
+    (void)ReadFile(file, buffer, sizeof(buffer) - 1, &got, nullptr);
+    CloseHandle(file);
+    const char first = got == 0 ? '\0' : static_cast<char>(buffer[0] | 0x20);
+    switch (first) {
+        case 'a': return BuildBisect::noWrites;
+        case 'b': return BuildBisect::slotsOnly;
+        case 'c': return BuildBisect::customizeOnly;
+        case 'd': return BuildBisect::coloursOnly;
+        default: return BuildBisect::full;
+    }
+}
+
+const char* build_bisect_name(BuildBisect mode) {
+    switch (mode) {
+        case BuildBisect::noWrites: return "A -- NOTHING is written";
+        case BuildBisect::slotsOnly: return "B -- only the nine slot classes are written";
+        case BuildBisect::customizeOnly: return "C -- only FDACustomizeData is written";
+        case BuildBisect::coloursOnly: return "D -- only the trigger and the shell colours are written";
+        default: return "FULL -- every write is on (no dsh-build-bisect.txt beside the DLL)";
+    }
+}
+
+}
+
 bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& actorOut,
-                                std::string& report, std::string& note) {
+                                std::string& report, std::string& note, bool& retryableOut) {
     using namespace offsets;
     actorOut = 0;
+    retryableOut = false;
     report.clear();
     note.clear();
 
@@ -1976,7 +2249,14 @@ bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& a
         return false;
     }
 
-    const std::uintptr_t world = live_world_address();
+    const SpawnWorld spawnWorld = resolve_spawn_world();
+    const std::uintptr_t world = spawnWorld.world;
+    DSH_INFO("build: %s", spawnWorld.note.c_str());
+    if (world < 0x10000) {
+        note = spawnWorld.note;
+        retryableOut = true;
+        return false;
+    }
     NamedObject gsClass, gsCdo, beginFn, finishFn;
     if (!find_uclass("GameplayStatics", gsClass) ||
         !find_object_matching(
@@ -1999,23 +2279,15 @@ bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& a
     const ProcessEventFn processEventFn = reinterpret_cast<ProcessEventFn>(pe.address);
     TransformRaw xform = identity_transform();
 
-    ParamBuffer begin;
-    begin.set<void*>(0x00, reinterpret_cast<void*>(world));
-    begin.set<void*>(0x08, reinterpret_cast<void*>(machineClass));
-    begin.set<TransformRaw>(0x10, xform);
-    begin.set<std::uint8_t>(0x40, 0);
-    begin.set<void*>(0x48, nullptr);
-    begin.set<void*>(0x50, nullptr);
-    processEventFn(reinterpret_cast<void*>(gsCdo.address), reinterpret_cast<void*>(beginFn.address),
-                   begin.data());
-    const auto spawned = reinterpret_cast<std::uintptr_t>(begin.get<void*>(0x50));
-    if (spawned < 0x10000) {
-        note = "BeginDeferredActorSpawnFromClass produced no actor for '" + loadout.className + "'";
-        return false;
-    }
+    const BuildBisect bisect = build_bisect_mode();
+    const bool writeSlots = bisect == BuildBisect::full || bisect == BuildBisect::slotsOnly;
+    const bool writeCustomize = bisect == BuildBisect::full || bisect == BuildBisect::customizeOnly;
+    const bool writeColours = bisect == BuildBisect::full || bisect == BuildBisect::coloursOnly;
+    const bool writeTrigger = bisect == BuildBisect::full || bisect == BuildBisect::coloursOnly;
+    DSH_INFO("build: bisect mode %s", build_bisect_name(bisect));
 
-    int         slotsWritten = 0;
-    std::string failedSlots;
+    std::uintptr_t slotClasses[kMachineSlotCount] = {};
+    std::string    slotFailures[kMachineSlotCount];
     for (int i = 0; i < kMachineSlotCount; ++i) {
         const MachineLoadout::Slot& slot = loadout.slots[i];
         if (!slot.present) continue;
@@ -2024,23 +2296,102 @@ bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& a
             NamedObject found;
             if (find_uclass(slot.className.c_str(), found)) slotClass = found.address;
         }
-
         if (slotClass >= 0x10000) {
             const std::string slotName = object_name_of(slotClass);
             if (slotName != slot.className) {
-                if (!failedSlots.empty()) failedSlots += ", ";
-                failedSlots += "slot " + std::to_string(i) + " " + kMachineSlotNames[i] + " '" +
-                               slot.className + "' (the loaded class is '" + slotName + "')";
+                slotFailures[i] = "slot " + std::to_string(i) + " " + kMachineSlotNames[i] + " '" +
+                                  slot.className + "' (the loaded class is '" + slotName + "')";
                 continue;
             }
         }
-
         if (slotClass < 0x10000) {
-            if (!failedSlots.empty()) failedSlots += ", ";
-            failedSlots += "slot " + std::to_string(i) + " " + kMachineSlotNames[i] + " '" +
-                           slot.className + "'";
+            slotFailures[i] = "slot " + std::to_string(i) + " " + kMachineSlotNames[i] + " '" +
+                              slot.className + "'";
             continue;
         }
+        slotClasses[i] = slotClass;
+    }
+
+    std::uintptr_t partClasses[4] = {};
+    std::string    partFailures[4];
+    if (loadout.customizePresent && writeCustomize) {
+        for (int k = 0; k < 4; ++k) {
+            if (loadout.partsItemPath[k].empty()) continue;
+            std::uintptr_t itemClass = load_asset_by_path(loadout.partsItemPath[k]);
+            if (itemClass < 0x10000) {
+                NamedObject found;
+                if (find_uclass(loadout.partsItemName[k].c_str(), found)) itemClass = found.address;
+            }
+            if (itemClass >= 0x10000 && !loadout.partsItemName[k].empty()) {
+                const std::string itemName = object_name_of(itemClass);
+                if (itemName != loadout.partsItemName[k]) {
+                    partFailures[k] = std::string(kPartsItemNames[k]) + " '" + loadout.partsItemName[k] +
+                                      "' (the loaded class is '" + itemName + "')";
+                    continue;
+                }
+            }
+            if (itemClass < 0x10000) {
+                partFailures[k] = std::string(kPartsItemNames[k]) + " '" + loadout.partsItemName[k] + "'";
+                continue;
+            }
+            partClasses[k] = itemClass;
+        }
+    }
+
+    {
+        std::string slots;
+        int absent = 0, resolved = 0, unresolved = 0;
+        for (int i = 0; i < kMachineSlotCount; ++i) {
+            if (!loadout.slots[i].present) {
+                slots += " -";
+                ++absent;
+                continue;
+            }
+            if (slotClasses[i] >= 0x10000) {
+                slots += " *";
+                ++resolved;
+            } else {
+                slots += " x";
+                ++unresolved;
+            }
+        }
+        DSH_INFO("build: slots for '%s' -- [%s] ( * written, x NOT RESOLVED, - absent ); %d written, %d NOT "
+                 "resolved, %d absent. A slot that is not written keeps whatever the class's own "
+                 "construction put there, and the construction reads it back when this actor is finished",
+                 loadout.className.c_str(), slots.c_str(), resolved, unresolved, absent);
+    }
+
+    ParamBuffer begin;
+    begin.set<void*>(0x00, reinterpret_cast<void*>(world));
+    begin.set<void*>(0x08, reinterpret_cast<void*>(machineClass));
+    begin.set<TransformRaw>(0x10, xform);
+    begin.set<std::uint8_t>(0x40, 0);
+    begin.set<void*>(0x48, nullptr);
+    begin.set<void*>(0x50, nullptr);
+    if (!process_event_guarded(processEventFn, reinterpret_cast<void*>(gsCdo.address),
+                               reinterpret_cast<void*>(beginFn.address), begin.data())) {
+        note = process_event_fault_text("BeginDeferredActorSpawnFromClass", loadout.className);
+        retryableOut = true;
+        log_engine_fault_window("BeginDeferredActorSpawnFromClass", world, machineClass, 0);
+        return false;
+    }
+    const auto spawned = reinterpret_cast<std::uintptr_t>(begin.get<void*>(0x50));
+    if (spawned < 0x10000) {
+        note = "BeginDeferredActorSpawnFromClass produced no actor for '" + loadout.className + "'";
+        return false;
+    }
+
+    int         slotsWritten = 0;
+    std::string failedSlots;
+    for (int i = 0; writeSlots && i < kMachineSlotCount; ++i) {
+        const MachineLoadout::Slot& slot = loadout.slots[i];
+        if (!slot.present) continue;
+        if (!slotFailures[i].empty()) {
+            if (!failedSlots.empty()) failedSlots += ", ";
+            failedSlots += slotFailures[i];
+            continue;
+        }
+        const std::uintptr_t slotClass = slotClasses[i];
         const std::uintptr_t slotAddress =
             spawned + kMachineAssembleDataOffset + static_cast<std::uintptr_t>(i) * kMachineSlotStride;
         const std::int32_t level = static_cast<std::int32_t>(slot.level);
@@ -2054,9 +2405,9 @@ bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& a
         }
         ++slotsWritten;
     }
-    if (!write_process_bytes(spawned + kMachineTriggerDataOffset, loadout.trigger,
-                             sizeof(loadout.trigger))) {
-        note = "FDATriggerData at could not be written";
+    if (writeTrigger && !write_process_bytes(spawned + kMachineTriggerDataOffset, loadout.trigger,
+                                            sizeof(loadout.trigger))) {
+        note = "FDATriggerData could not be written";
     }
 
     int         partsItemsWritten = 0;
@@ -2068,27 +2419,12 @@ bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& a
     if (loadout.customizePresent) {
         for (int k = 0; k < 4; ++k) {
             if (loadout.partsItemPath[k].empty()) continue;
-            std::uintptr_t itemClass = load_asset_by_path(loadout.partsItemPath[k]);
-            if (itemClass < 0x10000) {
-                NamedObject found;
-                if (find_uclass(loadout.partsItemName[k].c_str(), found)) itemClass = found.address;
-            }
-
-            if (itemClass >= 0x10000 && !loadout.partsItemName[k].empty()) {
-                const std::string itemName = object_name_of(itemClass);
-                if (itemName != loadout.partsItemName[k]) {
-                    if (!failedParts.empty()) failedParts += ", ";
-                    failedParts += std::string(kPartsItemNames[k]) + " '" + loadout.partsItemName[k] +
-                                   "' (the loaded class is '" + itemName + "')";
-                    continue;
-                }
-            }
-
-            if (itemClass < 0x10000) {
+            if (!partFailures[k].empty()) {
                 if (!failedParts.empty()) failedParts += ", ";
-                failedParts += std::string(kPartsItemNames[k]) + " '" + loadout.partsItemName[k] + "'";
+                failedParts += partFailures[k];
                 continue;
             }
+            const std::uintptr_t itemClass = partClasses[k];
             if (write_process_bytes(spawned + kMachineCustomizeDataOffset +
                                         static_cast<std::uintptr_t>(k) * 8,
                                     &itemClass, sizeof(itemClass))) {
@@ -2124,7 +2460,7 @@ bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& a
     std::size_t moduleColorFirstDiff = 0;
 
     float moduleColorsSettled[kModuleColorCount][kModuleColorChannels][kModuleColorComponents] = {};
-    if (loadout.moduleColoringPresent) {
+    if (loadout.moduleColoringPresent && writeColours) {
         moduleColorsWritten =
             write_process_bytes(spawned + kMachineModuleColorOffset, loadout.moduleColoring,
                                 kModuleColorBytes);
@@ -2167,12 +2503,39 @@ bool spawn_machine_with_loadout(const MachineLoadout& loadout, std::uintptr_t& a
         }
     }
 
+    {
+        std::string liveWhy;
+        if (!object_is_still_registered(spawned, liveWhy)) {
+            note = "the deferred actor " + hex_ptr(spawned) + " is not a live object any more (" +
+                   liveWhy + "), so it was NOT finished and nothing was handed to the engine";
+            return false;
+        }
+        const std::string spawnedClass = object_class_name(spawned);
+        if (spawnedClass != loadout.className) {
+            const int removed = puppet_destroy_actors(
+                {spawned}, "the deferred actor's class is not the one the host named");
+            note = "the deferred actor " + hex_ptr(spawned) + " reads back as '" + spawnedClass +
+                   "', not the '" + loadout.className + "' the host named -- it was DESTROYED (" +
+                   std::to_string(removed) + " actor(s)) instead of being finished with the host's data "
+                   "written at the machine offsets of a class it is not";
+            return false;
+        }
+    }
+
     ParamBuffer finish;
     finish.set<void*>(0x00, reinterpret_cast<void*>(spawned));
     finish.set<TransformRaw>(0x10, xform);
     finish.set<void*>(0x40, nullptr);
-    processEventFn(reinterpret_cast<void*>(gsCdo.address), reinterpret_cast<void*>(finishFn.address),
-                   finish.data());
+    if (!process_event_guarded(processEventFn, reinterpret_cast<void*>(gsCdo.address),
+                               reinterpret_cast<void*>(finishFn.address), finish.data())) {
+        log_engine_fault_window("FinishSpawningActor", world, machineClass, spawned);
+        const int removed =
+            puppet_destroy_actors({spawned}, "FinishSpawningActor faulted inside the engine");
+        note = process_event_fault_text("FinishSpawningActor", loadout.className) +
+               " (the deferred actor was destroyed: " + std::to_string(removed) + ")";
+        retryableOut = true;
+        return false;
+    }
     std::uintptr_t actor = reinterpret_cast<std::uintptr_t>(finish.get<void*>(0x40));
     if (actor < 0x10000) actor = spawned;
     actorOut = actor;
@@ -2328,7 +2691,7 @@ int puppet_destroy_all_hosts() {
     return destroyed;
 }
 
-int puppet_destroy_actors(const std::vector<std::uintptr_t>& actors) {
+int puppet_destroy_actors(const std::vector<std::uintptr_t>& actors, const char* reason) {
     if (actors.empty()) return 0;
     NamedObject actorClass, destroyFn;
     if (!find_uclass("Actor", actorClass) ||
@@ -2354,8 +2717,9 @@ int puppet_destroy_actors(const std::vector<std::uintptr_t>& actors) {
         processEventFn(reinterpret_cast<void*>(a), reinterpret_cast<void*>(destroyFn.address), nullptr);
         ++destroyed;
     }
-    DSH_INFO("puppet-cleanup: a player was gone for 20 s -- destroyed %d of %zu actor(s) of that doll (%d were "
-             "already gone)", destroyed, actors.size(), alreadyGone);
+    DSH_INFO("puppet-cleanup: %s -- destroyed %d of %zu actor(s) of that doll (%d were already gone)",
+             reason != nullptr && reason[0] != '\0' ? reason : "no reason was given",
+             destroyed, actors.size(), alreadyGone);
     return destroyed;
 }
 
@@ -2636,7 +3000,7 @@ bool make_ftext(const std::wstring& text, unsigned char* out18, std::string& not
                 s_fn = function.address;
                 std::uintptr_t cdo = 0;
                 if (!read_process_bytes(klass + 0x0118, &cdo, sizeof(cdo)) || cdo < 0x10000) {
-                    s_refusal = "the KismetTextLibrary class default object at could not be read, "
+                    s_refusal = "the KismetTextLibrary class default object could not be read, "
                                 "and a static function is called on the default object";
                 } else {
                     s_cdo = cdo;
@@ -2706,7 +3070,7 @@ bool resolve_static_ufunction(const char* className, const char* functionName, s
     }
     std::uintptr_t object = 0;
     if (!read_process_bytes(klass + 0x0118, &object, sizeof(object)) || object < 0x10000) {
-        refusal = std::string("the ") + className + " class default object at could not be read, "
+        refusal = std::string("the ") + className + " class default object could not be read, "
                   "and a static function is called on the default object";
         return false;
     }
@@ -3099,7 +3463,7 @@ MenuHandle menu_show_select(std::uintptr_t causer, const std::vector<std::wstrin
                 s_fn = function.address;
                 std::uintptr_t cdo = 0;
                 if (!read_process_bytes(klass + 0x0118, &cdo, sizeof(cdo)) || cdo < 0x10000) {
-                    s_refusal = "the DADialogueTask_Select class default object at could not be "
+                    s_refusal = "the DADialogueTask_Select class default object could not be "
                                 "read, and a static function is called on the default object";
                 } else {
                     s_cdo = cdo;
@@ -3527,34 +3891,11 @@ std::string ammo_params_summary(std::uintptr_t actor) {
                                         : "<null>");
     return buffer;
 }
-
-std::string ammo_actor_summary(std::uintptr_t actor) {
-    std::uint64_t owner = 0, instigator = 0, target = 0, socket = 0;
-    std::int32_t ignoreCount = -1;
-    try_read_u64(actor + 0x00E0, owner);
-    try_read_u64(actor + 0x0118, instigator);
-    try_read_u64(actor + 0x0348, target);
-    try_read_u64(actor + 0x0350, socket);
-    try_read_bytes(actor + 0x0358 + 0x08, &ignoreCount, sizeof(ignoreCount));
-    std::string socketName;
-    std::string socketNote;
-    if ((socket & 0xFFFFFFFFull) != 0) {
-        resolve_fname(static_cast<std::uint32_t>(socket & 0xFFFFFFFFull), socketName, socketNote);
-    }
-    std::string damageTypeIgnored;
-    const auto describe = [](std::uint64_t value) -> std::string {
-        if (value < 0x10000) return "<null>";
-        const auto object = static_cast<std::uintptr_t>(value);
-        return object_name_of(object) + " [" + class_name_of(object) + "]";
-    };
-    return "owner=" + describe(owner) + " instigator=" + describe(instigator) +
-           " target=" + describe(target) + " socket='" + socketName + "' ignoring=" +
-           std::to_string(ignoreCount) + " | " + ammo_params_summary(actor);
-}
-
 }
 
 std::string ammo_params_text(std::uintptr_t actor) { return ammo_params_summary(actor); }
+
+
 
 namespace {
 
@@ -3640,18 +3981,27 @@ bool prepare_ammo_spawn(const AmmoSpawnRequest& request, const LockonTarget& hom
     std::memcpy(out.params, request.params, sizeof(out.params));
     std::string unresolved;
     const auto fillPointer = [&](std::size_t blockOffset, const std::string& path, const char* what) {
-        if (path.empty()) return;
+        if (path.empty()) return true;
         std::uintptr_t resolved = load_asset_by_path(path);
-        if (resolved < 0x10000) resolved = 0;
-        if (resolved == 0) {
+        if (resolved < 0x10000) {
             if (!unresolved.empty()) unresolved += ", ";
             unresolved += std::string(what) + " '" + path + "'";
+            return false;
         }
         std::memcpy(out.params + blockOffset, &resolved, sizeof(resolved));
+        return true;
     };
-    fillPointer(0x18, request.speedCurvePath, "speed transition curve");
-    fillPointer(0x48, request.pointDamageCurvePath, "point damage transition curve");
-    fillPointer(0xA8, request.damageTypePath, "damage type");
+    const bool speedCurveResolved =
+        fillPointer(0x18, request.speedCurvePath, "speed transition curve");
+    const bool pointCurveResolved =
+        fillPointer(0x48, request.pointDamageCurvePath, "point damage transition curve");
+    const bool damageTypeResolved = fillPointer(0xA8, request.damageTypePath, "damage type");
+    if (!speedCurveResolved || !pointCurveResolved || !damageTypeResolved) {
+        note = "REFUSED: this machine cannot resolve " + unresolved +
+               ", and a null in that slot is exactly the read at +0x10C that 688-1 died on -- nothing was "
+               "spawned for this shot";
+        return false;
+    }
 
     out.actorClass = ammoClass;
     out.processEvent = reinterpret_cast<std::uintptr_t>(s_pe);
@@ -3680,7 +4030,7 @@ bool prepare_ammo_spawn(const AmmoSpawnRequest& request, const LockonTarget& hom
         out.setSocketFunction = s_setSocket;
     }
 
-    note = unresolved.empty() ? std::string() : ("UNRESOLVED and left null: " + unresolved);
+    note.clear();
     return true;
 }
 
@@ -4115,7 +4465,12 @@ bool spawn_ammo_from_params(const AmmoSpawnPrepared& prepared, const ActorPlacem
     }
 
     alignas(16) unsigned char frame[kAmmoFrameBytes] = {};
-    const std::uintptr_t world = live_world_address();
+    const SpawnWorld spawnWorld = resolve_spawn_world();
+    const std::uintptr_t world = spawnWorld.world;
+    if (world < 0x10000) {
+        note = "the projectile was NOT spawned: " + spawnWorld.note;
+        return false;
+    }
     std::memcpy(frame + kAmmoFrameWorldContext, &world, sizeof(world));
     const std::uintptr_t ammoClass = prepared.actorClass;
     std::memcpy(frame + kAmmoFrameClass, &ammoClass, sizeof(ammoClass));
@@ -4161,8 +4516,12 @@ bool spawn_ammo_from_params(const AmmoSpawnPrepared& prepared, const ActorPlacem
         std::memcpy(frame + kAmmoFrameIgnore + 0x0C, &capacity, sizeof(capacity));
     }
     const ProcessEventFn processEvent = reinterpret_cast<ProcessEventFn>(prepared.processEvent);
-    processEvent(reinterpret_cast<void*>(prepared.gameplayStaticsCdo),
-                 reinterpret_cast<void*>(prepared.spawnAmmoFunction), frame);
+    const std::string ammoClassName = object_name_of(prepared.actorClass);
+    if (!process_event_guarded(processEvent, reinterpret_cast<void*>(prepared.gameplayStaticsCdo),
+                               reinterpret_cast<void*>(prepared.spawnAmmoFunction), frame)) {
+        note = process_event_fault_text("SpawnAmmo", ammoClassName);
+        return false;
+    }
 
     std::memcpy(&actorOut, frame + kAmmoFrameReturn, sizeof(actorOut));
     if (actorOut < 0x10000) {

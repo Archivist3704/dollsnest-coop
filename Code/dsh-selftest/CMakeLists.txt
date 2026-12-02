@@ -7,7 +7,6 @@ add_executable(dsh-selftest
     "${CMAKE_CURRENT_SOURCE_DIR}/../dsh-game/src/movement_input_wire.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../dsh-game/src/movement_state_wire.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../dsh-game/src/module_component.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../dsh-game/src/observed_watch.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../dsh-game/src/health_wire.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../dsh-game/src/ammo_spawn.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../dsh-game/src/item_wire.cpp"

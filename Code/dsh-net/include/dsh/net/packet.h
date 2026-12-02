@@ -24,8 +24,6 @@ enum class MessageType : std::uint16_t {
 
     ammoSpawn = 22,
 
-    gameplayEvent = 32,
-
     healthReport = 33,
     healthBroadcast = 34,
 

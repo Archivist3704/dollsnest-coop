@@ -2,6 +2,7 @@
 
 #include "dsh/reflect/scanner.h"
 #include "dsh/reflect/offsets.h"
+#include "reflect_util.h"
 #include "dsh/reflect/spawn.h"
 #include "dsh/reflect/world.h"
 
@@ -16,49 +17,12 @@ namespace dsh::reflect {
 namespace {
 
 using namespace dsh::reflect::offsets;
+using namespace dsh::reflect::detail;
 
-constexpr std::uint32_t kWorldLevels = 0x0138;
-constexpr std::uint32_t kLevelActors = 0x0098;
 constexpr std::uint32_t kMaxLevels = 4096;
 constexpr std::uint32_t kMaxActorsPerLevel = 200000;
 constexpr std::uint32_t kLocationFrameBytes = 0x10;
 
-std::uint64_t read_u64(std::uintptr_t addr) {
-    std::uint64_t v = 0;
-    if (!try_read_u64(addr, v)) return 0;
-    return v;
-}
-
-std::string name_of_object(std::uintptr_t obj) {
-    const std::uint64_t nameField = read_u64(obj + kUObjectNameOffset);
-    if (nameField == 0) return {};
-    std::string out;
-    std::string note;
-    if (!resolve_fname(static_cast<std::uint32_t>(nameField & 0xFFFFFFFFu), out, note)) return {};
-    return out;
-}
-
-struct ArrayHeader {
-    std::uintptr_t data = 0;
-    std::uint32_t  num = 0;
-    std::uint32_t  max = 0;
-};
-
-bool read_tarray(std::uintptr_t addr, std::uint32_t limit, ArrayHeader& out) {
-    const std::uint64_t data = read_u64(addr);
-    std::uint32_t num = 0;
-    std::uint32_t max = 0;
-    if (!try_read_u32(addr + 8, num) || !try_read_u32(addr + 12, max)) return false;
-    if (num == 0) {
-        out = ArrayHeader{};
-        return true;
-    }
-    if (num > limit || max < num || data < 0x10000) return false;
-    out.data = static_cast<std::uintptr_t>(data);
-    out.num = num;
-    out.max = max;
-    return true;
-}
 
 bool name_is_gate_ish(const std::string& cls) {
     static const char* const kWords[] = {"DigitalWall", "Gate",   "Door",   "Portal",
@@ -82,7 +46,7 @@ GateSurvey survey_gates() {
     s.worldFound = true;
 
     ArrayHeader levels;
-    if (!read_tarray(live.world + kWorldLevels, kMaxLevels, levels)) {
+    if (!read_tarray(live.world + world_offsets::kLevels, kMaxLevels, levels)) {
         s.note = "UWorld::Levels could not be read, so no level was walked";
         return s;
     }
@@ -106,7 +70,7 @@ GateSurvey survey_gates() {
         ++s.levelsWalked;
 
         ArrayHeader actors;
-        if (!read_tarray(static_cast<std::uintptr_t>(levelPtr) + kLevelActors, kMaxActorsPerLevel,
+        if (!read_tarray(static_cast<std::uintptr_t>(levelPtr) + level_offsets::kActors, kMaxActorsPerLevel,
                          actors)) {
             continue;
         }

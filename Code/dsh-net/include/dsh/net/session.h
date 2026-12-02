@@ -51,7 +51,7 @@ struct Peer {
     std::uint32_t clockSamples = 0;
 
     bool          pingInFlight = false;
-    std::uint64_t pingSentMs = 0;
+    std::uint64_t clockProbeMs = 0;
 
     std::uint64_t windowStartMs = 0;
     std::uint32_t bytesThisWindow = 0;
@@ -172,6 +172,8 @@ private:
                         std::span<const std::uint8_t> payload);
     void   send_raw(const Peer& p, std::span<const std::uint8_t> bytes);
     void   note_bytes(Peer& p, std::uint32_t n, std::uint64_t nowMs);
+
+    std::uint64_t nowMs_ = 0;
     Peer*  ensure_peer_for(const Endpoint& from, std::uint64_t nowMs, const std::string& name,
                            bool createIfMissing);
     void   push_event(SessionEventKind kind, PeerId peer, std::uint32_t value, std::string text);
@@ -189,7 +191,6 @@ private:
     std::uint32_t        nextSequence_ = 1;
     std::uint64_t        nextAnnounceMs_ = 0;
     std::uint64_t        handshakeStartMs_ = 0;
-    std::uint8_t         nextPeerSlot_ = 1;
 };
 
 }

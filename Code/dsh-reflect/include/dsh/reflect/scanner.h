@@ -36,7 +36,7 @@ struct SectionInfo {
     }
 };
 
-[[nodiscard]] ModuleInfo   main_module();
+[[nodiscard]] const ModuleInfo& main_module();
 [[nodiscard]] std::vector<SectionInfo> sections_of(const ModuleInfo& module);
 
 [[nodiscard]] bool looks_like_image_pointer(std::uintptr_t v);

@@ -5,7 +5,7 @@
 『Dolls Nest』のための協力プレイ（PvE）modです。
 mod 本体はネイティブ DLL と小さなローダー、そして仮想 LAN のときに優先して照合するリストでできています。
 
-> **状態**：v685。2 台・3 台のマシンで実機確認済み（ゲーム 1.3.2）。このリポジトリはそのビルドのソースです。
+> **状態**：v726。2 台・3 台のマシンで実機確認済み（ゲーム 1.3.2）。このリポジトリはそのビルドのソースです。
 >
 > **ライセンス**：すべての権利を留保 —— **商用利用は許可していません**。末尾の「ライセンス」を参照。
 
@@ -17,7 +17,7 @@ mod 本体はネイティブ DLL と小さなローダー、そして仮想 LAN 
 
 ### インストール
 
-1. [Releases](../../releases/latest) から `DollsNest-coop-v685.zip` をダウンロードし、Steam ライブラリのディレクトリに解凍します。
+1. [Releases](../../releases/latest) から `DollsNest-coop-v726.zip` をダウンロードし、Steam ライブラリのディレクトリに解凍します。
 
    ```
    <Steam ライブラリ>\steamapps\common\Dolls Nest\
@@ -57,10 +57,10 @@ mod 本体はネイティブ DLL と小さなローダー、そして仮想 LAN 
 Visual Studio 2022/2026 のビルドツール（MSVC 19.5x）と CMake 3.2x 以上が必要です。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\build\build.ps1 -BootstrapName dollsnest-coop-v685
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build\build.ps1 -BootstrapName dollsnest-coop-v726
 ```
 
-出力は `out\bin\dollsnest-coop-v685.dll`（`.pdb` 付き）。成功すると `[build] OK` を表示して 0 で終了します。
+出力は `out\bin\dollsnest-coop-v726.dll`（`.pdb` 付き）。成功すると `[build] OK` を表示して 0 で終了します。
 0 以外で終わったときは、スクリプトが DLL を渡すのを拒否しています —— 成果物がない、要求した名前と違う、
 DLL がソースより古い、のいずれかです。直前の `[build]` 警告に理由が出ます。
 
@@ -70,7 +70,7 @@ DLL がソースより古い、のいずれかです。直前の `[build]` 警�
 out\bin\dsh-selftest.exe
 ```
 
-`checks: 734 failures: 0` と出れば通っています。
+`checks: 709 failures: 0` と出れば通っています。
 
 ### 構成
 
@@ -81,7 +81,7 @@ out\bin\dsh-selftest.exe
 | `Code/dsh-reflect` | ゲーム内 actor の読み書き。フィールド配置を知っている唯一の場所 |
 | `Code/dsh-net` | UDP 転送、セッションのハンドシェイク、パケットの外枠 |
 | `Code/dsh-sync` | 補間、再生クロック、送信のリズム |
-| `Code/dsh-platform` | ログ、フックのラッパー、ファイルハッシュ |
+| `Code/dsh-platform` | ログ、クラッシュ捕捉、エンジン呼び出しのガード、フックのラッパー、ファイルハッシュ |
 | `Code/dsh-selftest` | オフラインのスイート。ゲームを必要としない部分 |
 | `Code/dsh-proxy` | `version.dll` を装ってゲーム自身に mod を読み込ませる薄い殻 |
 | `tools/build`、`tools/deploy` | ビルド、ゲームディレクトリへの配備、配布パッケージの作成 |
@@ -95,7 +95,7 @@ out\bin\dsh-selftest.exe
 ### 補足
 
 - `Code/third_party/minhook` は同梱の第三者ライブラリ（BSD-2-Clause）で、唯一の外部依存です。
-- `Code/third_party/layout` は配布しません。オフセットはコードに埋め込み、実行時に検証します。
+- `Code/third_party/sdk` は配布しません。オフセットはコードに埋め込み、実行時に検証します。
 - 2 台のマシンは同じビルドでなければなりません。ログの最初の画面に出る `file sha256=` が一致している必要があります。
 
 ---

@@ -74,10 +74,19 @@ void note_ammo_refused();
 
 void note_ammo_foreign();
 
+struct AmmoPointerPath {
+    std::uintptr_t pointer = 0;
+    std::string    path;
+};
+
+[[nodiscard]] std::string ammo_unnamed_pointer(const AmmoPointerPath& speed,
+                                               const AmmoPointerPath& point,
+                                               const AmmoPointerPath& damage);
+
 void request_process_event_trace(std::uint64_t untilMs);
 [[nodiscard]] std::uint64_t process_event_trace_until_ms();
 
-inline constexpr std::uint8_t kAmmoWireFormat = 3;
+inline constexpr std::uint8_t kAmmoWireFormat = 4;
 
 inline constexpr std::uint8_t kAmmoTargetNone     = 0;
 inline constexpr std::uint8_t kAmmoTargetOwnDoll  = 1;

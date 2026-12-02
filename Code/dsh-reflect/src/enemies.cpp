@@ -5,6 +5,7 @@
 #include "dsh/platform/log.h"
 #include "dsh/reflect/reflection.h"
 #include "dsh/reflect/offsets.h"
+#include "reflect_util.h"
 #include "dsh/reflect/spawn.h"
 #include "dsh/reflect/world.h"
 
@@ -22,9 +23,8 @@ namespace dsh::reflect {
 namespace {
 
 using namespace dsh::reflect::offsets;
+using namespace dsh::reflect::detail;
 
-constexpr std::uint32_t kWorldLevels = 0x0138;
-constexpr std::uint32_t kLevelActors = 0x0098;
 constexpr std::uint32_t kPawnController = 0x0258;
 
 constexpr std::uint32_t kMaxLevels = 4096;
@@ -33,47 +33,10 @@ constexpr int           kMaxSuperChain = 32;
 
 constexpr std::uint32_t kLocationFrameBytes = 0x10;
 
-std::uint64_t read_u64(std::uintptr_t addr) {
-    std::uint64_t v = 0;
-    if (!try_read_u64(addr, v)) return 0;
-    return v;
-}
-
 constexpr std::uint32_t kMaxMachinesListed = 8;
 bool read_actor_location(std::uintptr_t actor, const FunctionRef& fn, float& x, float& y, float& z,
                          std::string& note);
 
-std::string name_of_object(std::uintptr_t obj) {
-    const std::uint64_t nameField = read_u64(obj + kUObjectNameOffset);
-    if (nameField == 0) return {};
-    std::string out;
-    std::string note;
-    if (!resolve_fname(static_cast<std::uint32_t>(nameField & 0xFFFFFFFFu), out, note)) return {};
-    return out;
-}
-
-struct ArrayHeader {
-    std::uintptr_t data = 0;
-    std::uint32_t  num = 0;
-    std::uint32_t  max = 0;
-};
-
-bool read_tarray(std::uintptr_t addr, std::uint32_t limit, ArrayHeader& out) {
-    const std::uint64_t data = read_u64(addr);
-    std::uint32_t num = 0;
-    std::uint32_t max = 0;
-    if (!try_read_u32(addr + 8, num) || !try_read_u32(addr + 12, max)) return false;
-    if (num == 0) {
-        out = ArrayHeader{};
-        return true;
-    }
-    if (num > limit) return false;
-    if (max < num || data < 0x10000) return false;
-    out.data = static_cast<std::uintptr_t>(data);
-    out.num = num;
-    out.max = max;
-    return true;
-}
 
 bool class_derives_from_named(std::uintptr_t cls, const char* baseName,
                               std::unordered_map<std::uintptr_t, bool>& cache) {
@@ -111,11 +74,6 @@ bool name_is_enemy_ish(const std::string& cls) {
 
 }
 
-bool is_npc_character(const std::string& actorClass, const std::string& controllerClass) {
-    return actorClass.find("NPC") != std::string::npos ||
-           controllerClass.find("NPC") != std::string::npos;
-}
-
 std::string npc_exclusion_reason(const std::string& actorClass, const std::string& controllerClass) {
     const bool byActor = actorClass.find("NPC") != std::string::npos;
     const bool byController = controllerClass.find("NPC") != std::string::npos;
@@ -141,7 +99,7 @@ EnemySurvey survey_enemies(std::vector<AggroMachine>* machinesOut) {
     s.baseClass = resolve_uclass_address("DAAIController");
 
     ArrayHeader levels;
-    if (!read_tarray(live.world + kWorldLevels, kMaxLevels, levels)) {
+    if (!read_tarray(live.world + world_offsets::kLevels, kMaxLevels, levels)) {
         s.worldNote = "UWorld::Levels could not be read, so no level was walked";
         return s;
     }
@@ -169,7 +127,7 @@ EnemySurvey survey_enemies(std::vector<AggroMachine>* machinesOut) {
         ++s.levelsWalked;
 
         ArrayHeader actors;
-        if (!read_tarray(static_cast<std::uintptr_t>(levelPtr) + kLevelActors, kMaxActorsPerLevel,
+        if (!read_tarray(static_cast<std::uintptr_t>(levelPtr) + level_offsets::kActors, kMaxActorsPerLevel,
                          actors)) {
             continue;
         }
@@ -397,7 +355,7 @@ std::vector<AggroMachine> collect_machines(const FunctionRef& fnLocation,
         return out;
     }
     ArrayHeader levels;
-    if (!read_tarray(live.world + kWorldLevels, kMaxLevels, levels)) {
+    if (!read_tarray(live.world + world_offsets::kLevels, kMaxLevels, levels)) {
         note = "UWorld::Levels could not be read";
         return out;
     }
@@ -405,7 +363,7 @@ std::vector<AggroMachine> collect_machines(const FunctionRef& fnLocation,
         const std::uint64_t levelPtr = read_u64(levels.data + li * 8);
         if (levelPtr < 0x10000) continue;
         ArrayHeader actors;
-        if (!read_tarray(static_cast<std::uintptr_t>(levelPtr) + kLevelActors, kMaxActorsPerLevel,
+        if (!read_tarray(static_cast<std::uintptr_t>(levelPtr) + level_offsets::kActors, kMaxActorsPerLevel,
                          actors)) {
             continue;
         }
@@ -714,7 +672,8 @@ TargetOfferReport offer_puppets_as_candidates() {
     std::vector<const AggroMachine*> puppets;
     for (const AggroMachine& m : before.machines) {
         if (m.hasController) continue;
-        if (m.cls.find("NPC") != std::string::npos || m.name.find("NPC") != std::string::npos) {
+        if (!npc_exclusion_reason(m.cls, m.controllerCls).empty() ||
+            m.name.find("NPC") != std::string::npos) {
             ++out.npcMachines;
             continue;
         }
@@ -1109,11 +1068,10 @@ std::vector<std::string> impl_survey_owned_objects(std::uintptr_t actor, const s
             break;
         }
     }
-    if (found == 0) out.push_back(" (no weapon-like pointer found in..)");
+    if (found == 0) out.push_back(" (no weapon-like pointer found in this actor's pointer range)");
     return out;
 }
 std::uintptr_t asc_offset_cached = 0x0860;
-char g_ascNote[320] = {0};
 
 std::uintptr_t ability_system_of_actor(std::uintptr_t actor, bool* usedBoundedScan, std::string* note) {
     if (usedBoundedScan != nullptr) *usedBoundedScan = false;
@@ -1140,7 +1098,7 @@ std::uintptr_t ability_system_of_actor(std::uintptr_t actor, bool* usedBoundedSc
         }
         return static_cast<std::uintptr_t>(p);
     }
-    if (note != nullptr) *note = "nothing in.. holds an ability system";
+    if (note != nullptr) *note = "nothing in this actor's pointer range holds an ability system";
     return 0;
 }
 void collect_ability_systems(const EnemySurvey& survey,
@@ -1167,11 +1125,12 @@ void collect_ability_systems(const EnemySurvey& survey,
         if (asc != 0) { byOuter[e.actor] = asc; ++resolved; }
         if (usedScan) { ++bounded; if (boundedAt.empty()) boundedAt = "'" + e.actorName + "': " + one; }
     }
-    std::snprintf(g_ascNote, sizeof(g_ascNote),
-                  "resolved %u ability system(s) WITHOUT the object-table walk (%u needed the bounded "
-                  "per-actor scan%s%s)", resolved, bounded,
+    char buf[320] = {0};
+    std::snprintf(buf, sizeof(buf),
+                  "resolved %u ability system(s) from the actors the survey already named (%u needed the "
+                  "bounded per-actor scan%s%s)", resolved, bounded,
                   boundedAt.empty() ? "" : "; first one was ", boundedAt.c_str());
-    note = g_ascNote;
+    note = buf;
 }
 
 std::unordered_map<std::uintptr_t, std::vector<float>>& hp_snapshots() {
@@ -1197,7 +1156,7 @@ std::string hp_change_note(std::uintptr_t setAddress, const float* now, int coun
                           static_cast<double>(before), static_cast<double>(now[valueIndex]));
             note += buf;
         }
-        if (note.empty()) note = "NOTHING in.. moved since the previous reading";
+        if (note.empty()) note = "NOTHING in this actor's pointer range moved since the previous reading";
     }
     snapshots[setAddress] = std::vector<float>(now, now + count);
     return note;
@@ -1420,6 +1379,22 @@ void hp_watch_refresh_targets(bool includeNpcClassified) {
     std::string walkNote;
     collect_ability_systems(survey, ascByOuter, walkNote);
 
+    if (survey.enemies.empty()) {
+        std::string note = "health watch: the survey found NO enemy, so the target table is EMPTY and every "
+                           "name that arrives will be counted as 'not in my levels'";
+        char counts[256];
+        std::snprintf(counts, sizeof(counts),
+                      " -- levels walked %u, actors walked %llu, pawns walked %llu, world 0x%llX, level 0x%llX%s%s",
+                      survey.levelsWalked, static_cast<unsigned long long>(survey.actorsWalked),
+                      static_cast<unsigned long long>(survey.pawnsWalked),
+                      static_cast<unsigned long long>(live.world),
+                      static_cast<unsigned long long>(live.level),
+                      survey.worldNote.empty() ? "" : ", survey note: ", survey.worldNote.c_str());
+        note += counts;
+        if (!walkNote.empty()) note += ", ability systems: " + walkNote;
+        DSH_WARN("%s", note.c_str());
+    }
+
     if (live.pawn >= 0x10000) {
         const auto it = ascByOuter.find(live.pawn);
         if (it != ascByOuter.end()) {
@@ -1505,7 +1480,7 @@ bool hp_write_health(std::uintptr_t set, float value, float* readBackOut, std::s
         return false;
     }
     if (!write_process_bytes(set + 0x004C, &value, sizeof(value))) {
-        note = "the value at was written but the duplicate at was refused";
+        note = "the value was written but the duplicate was refused";
         return false;
     }
     float back = 0.0f;
@@ -1521,7 +1496,8 @@ bool hp_write_health(std::uintptr_t set, float value, float* readBackOut, std::s
     }
 
     return true;
-}}
+}
+}
 
 namespace dsh::reflect {
 
@@ -1556,7 +1532,7 @@ bool character_attribute_set(std::uintptr_t actor, std::uintptr_t& setOut, std::
     const auto set = static_cast<std::uintptr_t>(raw);
     const std::string cls = object_class_name(set);
     if (cls != "DACharacterAttributeSet") {
-        note = "the pointer at points at '" + (cls.empty() ? std::string("<unnamed>") : cls) +
+        note = "the pointer points at '" + (cls.empty() ? std::string("<unnamed>") : cls) +
                "', not a DACharacterAttributeSet -- is not that field on this build, so nothing is "
                "read from it";
         return false;
@@ -1574,7 +1550,7 @@ CharacterVitals character_vitals(std::uintptr_t actor) {
         !try_read_bytes(out.set + kAttributeMaxHealthOffset, &maxHealth, sizeof(maxHealth)) ||
         !try_read_bytes(out.set + kAttributeShieldOffset, &shield, sizeof(shield)) ||
         !try_read_bytes(out.set + kAttributeMaxShieldOffset, &maxShield, sizeof(maxShield))) {
-        out.note = "the attribute set is live but one of/// refused to read";
+        out.note = "the attribute set is live but one of the candidates refused to read";
         return out;
     }
     out.health = health;
@@ -1671,7 +1647,7 @@ std::vector<std::string> impl_survey_weapon_inner(std::uintptr_t weapon, const s
             break;
         }
     }
-    if (shown == 0) out.push_back(" (nothing readable in..)");
+    if (shown == 0) out.push_back(" (nothing readable in this actor's pointer range)");
     return out;
 }
 namespace dsh::reflect {
@@ -1883,7 +1859,7 @@ HpNotifyProbe hp_probe_set_and_notify(const std::string& namePart, float value) 
     out.name = target->name;
     float before = 0.0f;
     if (!try_read_bytes(target->set + 0x0048, &before, sizeof(before))) {
-        out.note = "the health field at could not be read";
+        out.note = "the health field could not be read";
         return out;
     }
     out.before = before;
@@ -2082,8 +2058,10 @@ BossMoveResult move_ai_character_near_player(const std::string& namePart, float 
                                 : ("'" + namePart + "' matches " + std::to_string(matched) + " characters");
         return out;
     }
-    if (target->name.find("NPC") != std::string::npos) {
-        out.note = "'" + target->name + "' is an NPC, and NPCs are not touched";
+    if (target->npcClassified || target->name.find("NPC") != std::string::npos) {
+        out.note = "'" + target->name + "' is " +
+                   (target->npcClassified ? "NPC-classified by its class name" : "named as an NPC") +
+                   ", and NPCs are not touched";
         return out;
     }
     const LiveObjects live = find_live_objects();
@@ -2121,8 +2099,10 @@ AiBootResult boot_one_ai_character(const std::string& namePart) {
                                 : ("'" + namePart + "' matches " + std::to_string(matched) + " characters");
         return out;
     }
-    if (target->name.find("NPC") != std::string::npos) {
-        out.note = "'" + target->name + "' is an NPC, and NPCs are not touched";
+    if (target->npcClassified || target->name.find("NPC") != std::string::npos) {
+        out.note = "'" + target->name + "' is " +
+                   (target->npcClassified ? "NPC-classified by its class name" : "named as an NPC") +
+                   ", and NPCs are not touched";
         return out;
     }
     out.attempted = true;

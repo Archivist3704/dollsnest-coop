@@ -1,6 +1,7 @@
 #include "dsh/bootstrap/bootstrap.h"
 
 #include "dsh/game/game.h"
+#include "dsh/platform/crash.h"
 #include "dsh/platform/hook.h"
 #include "dsh/platform/log.h"
 #include "dsh/platform/file_digest.h"
@@ -156,9 +157,6 @@ bool is_game_process(const std::string& exeBaseName) {
 }
 
 void run_selftest();
-void run_hook_selftest();
-
-bool g_runHookSelftestAtStartup = false;
 
 #if defined(DSH_HAVE_MINHOOK)
 namespace {
@@ -167,7 +165,6 @@ using ProcessEventFn = void(__fastcall*)(void*, void*, void*);
 
 ProcessEventFn g_originalProcessEvent = nullptr;
 std::uint32_t  g_ownWorkerThread = 0;
-std::atomic<std::uint64_t> g_gameThreadDrains{0};
 
 enum DamageWatchKind : std::uint8_t {
     kDmgNone = 0,
@@ -273,9 +270,6 @@ void damage_watch_observe(void* function, void* params) {
         }
     }
 
-    if (kind == kDmgPoint || kind == kDmgAny) {
-        dsh::game::note_damage_event(r.damagedActor, r.params, r.ms);
-    }
     return;
 }
 
@@ -366,7 +360,7 @@ void shot_trace_observe(void* function, void* self) {
         if (requested > nowMs) {
             g_shotTracing.store(true, std::memory_order_relaxed);
             g_shotTraceUntilMs.store(requested, std::memory_order_relaxed);
-            g_shotTraceBudget.store(400, std::memory_order_relaxed);
+            g_shotTraceBudget.store(60, std::memory_order_relaxed);
             DSH_INFO("shot-trace: ARMED by a projectile until %llu ms (a window of %llu ms) -- every UFunction "
                      "called for the first time in it will be named",
                      static_cast<unsigned long long>(requested),
@@ -375,26 +369,22 @@ void shot_trace_observe(void* function, void* self) {
             return;
         }
     }
+    {
+
+        if (dsh::reflect::current_thread_id() != dsh::reflect::game_thread_owner_id()) return;
+    }
     if (GetTickCount64() > g_shotTraceUntilMs.load(std::memory_order_relaxed)) {
         g_shotTracing.store(false, std::memory_order_relaxed);
         DSH_INFO("shot-trace: the window closed");
         return;
     }
 
-    {
-        static thread_local bool s_threadProbe = false;
-        if (!s_threadProbe) {
-            s_threadProbe = true;
-            DSH_INFO("thread-probe: shot_trace_observe (armed) from thread %u",
-                     static_cast<unsigned>(dsh::reflect::current_thread_id()));
-        }
-    }
     const auto fn = reinterpret_cast<std::uintptr_t>(function);
     if (fn == 0) return;
     if (!g_shotTraceSeen.insert(fn).second) return;
     if (g_shotTraceBudget.fetch_sub(1, std::memory_order_relaxed) - 1 < 0) {
         g_shotTracing.store(false, std::memory_order_relaxed);
-        DSH_WARN("shot-trace: the 160-line budget is spent; no further calls will be traced this session");
+        DSH_WARN("shot-trace: the 60-line budget is spent; no further calls will be traced this session");
         return;
     }
 
@@ -836,8 +826,7 @@ void __fastcall GameThreadProcessEventDetour(void* self, void* function, void* p
 
     if (dsh::reflect::current_thread_id() != g_ownWorkerThread) {
         if (dsh::reflect::game_thread_pending() != 0) {
-            const std::uint32_t ran = dsh::reflect::game_thread_drain();
-            g_gameThreadDrains.fetch_add(ran, std::memory_order_relaxed);
+            dsh::reflect::game_thread_drain();
         }
     }
 }
@@ -950,10 +939,14 @@ void hp_watch_tick() {
     if (!g_hpWatchArmed) return;
     ++g_hpWatchTicks;
     static std::uint64_t s_refreshMs = 0;
+    static std::uint64_t s_emptyRetryMs = 0;
     const std::uint64_t now = GetTickCount64();
-    if (dsh::reflect::hp_watch_targets().empty() || now - s_refreshMs >= 60000) {
+    const bool tableEmpty = dsh::reflect::hp_watch_targets().empty();
+    const bool due = tableEmpty ? (now - s_emptyRetryMs >= 5000) : (now - s_refreshMs >= 60000);
+    if (due) {
         dsh::reflect::hp_watch_refresh_targets(g_hpWatchIncludeNpc);
         s_refreshMs = now;
+        if (tableEmpty) s_emptyRetryMs = now;
         if (g_hpWatchLast.empty()) {
             DSH_INFO("hp watch: %zu target(s) cached, sampling from now on -- the FIRST reading of each is "
                      "the baseline, so nothing is reported for the values as they stand",
@@ -1191,7 +1184,6 @@ constexpr std::uint64_t kMenuActDelayMs = 2000;
 struct PendingAction {
     int           row = -1;
     std::uint64_t dueMs = 0;
-    bool          inSessionRows = false;
 };
 PendingAction g_pendingAction;
 
@@ -1337,7 +1329,7 @@ unsigned send_to_listed_peers(dsh::net::ITransport& socket, const std::vector<st
 
 std::vector<std::uint32_t> g_peerAddresses;
 std::string                g_peerNote;
-std::uint64_t              g_peerIgnored = 0;
+std::uint64_t              g_ignoredDatagramCount = 0;
 
 bool endpoint_ipv4(const dsh::net::Endpoint& e, std::uint32_t& address) {
     if (e.bytes.size() != 16) return false;
@@ -1532,7 +1524,7 @@ void discovery_tick(std::uint64_t nowMs) {
     for (const dsh::net::Datagram& d : got) {
 
         if (!endpoint_is_listed(d.from, g_peerAddresses)) {
-            if (g_peerIgnored++ < 8) {
+            if (g_ignoredDatagramCount++ < 8) {
                 DSH_INFO("discovery: IGNORED a datagram from %s -- peers.txt lists %s, so nothing from "
                          "outside that list is answered or joined while the list is active",
                          endpoint_text(d.from).c_str(), g_peerNote.c_str());
@@ -2043,6 +2035,7 @@ DWORD WINAPI worker_proc(LPVOID) {
         append_marker("!! log_init failed: no log sink. marker file is the only evidence.");
         return 1;
     }
+    dsh::platform::install_crash_handler(DSH_BUILD_STAMP);
 
     DSH_INFO("================================================================");
     DSH_INFO("dollsnest-coop bootstrap (worker) build=%s api=%u", DSH_BUILD_STAMP, kApiVersion);
@@ -2125,10 +2118,6 @@ DWORD WINAPI worker_proc(LPVOID) {
 
     run_selftest();
 
-    if (g_runHookSelftestAtStartup) {
-        run_hook_selftest();
-    }
-
 #if defined(DSH_HAVE_MINHOOK)
     dsh::reflect::set_game_thread_hook_installer(&InstallGameThreadHook);
 #endif
@@ -2183,9 +2172,6 @@ std::uint64_t g_sessionCommandOffset = 0;
 bool          g_sessionCommandOffsetKnown = false;
 
 bool session_command_allowed(const std::string& line) {
-
-    if (line.rfind("world net", 0) == 0) return false;
-
     if (line.rfind("ai", 0) == 0) return true;
     if (line.rfind("progress", 0) == 0) return true;
     if (line.rfind("world", 0) == 0) return true;
@@ -2204,13 +2190,11 @@ void menu_pump() {
 
     if (g_pendingAction.row >= 0 && monotonic_ms() >= g_pendingAction.dueMs) {
         const int row = g_pendingAction.row;
-        const bool inSessionRows = g_pendingAction.inSessionRows;
         g_pendingAction.row = -1;
         DSH_INFO("co-op menu: acting on the row chosen %llu ms ago -- row %d (%s)",
                  static_cast<unsigned long long>(kMenuActDelayMs), row,
-                 inSessionRows ? "it was shown as the in-session menu (keep / end)"
-                               : "it was shown as the usual menu (host / join / not now)");
-        act_on_menu_choice(row, inSessionRows);
+                 "it was shown as the usual menu (host / join / not now)");
+        act_on_menu_choice(row, false);
     }
 
     if (g_menuBuiltReady.exchange(false, std::memory_order_acquire)) {
@@ -2250,7 +2234,6 @@ void menu_pump() {
             if (!inSessionRows && (picked == 0 || picked == 1)) {
                 g_pendingAction.row = picked;
                 g_pendingAction.dueMs = now + kMenuActDelayMs;
-                g_pendingAction.inSessionRows = inSessionRows;
                 DSH_INFO("co-op menu: row %d starts something, so it is acted on in %llu ms -- the game is "
                          "still unwinding the dialogue it has just finished, and starting a blocking session "
                          "inside that is what crashed an earlier attempt",
@@ -2385,11 +2368,13 @@ void poll_command_file() {
         Sleep(250);
         ++tick;
 
+        dsh::platform::ensure_crash_handler();
+
         damage_watch_drain_entry();
-    hp_watch_tick();
-    hp_pin_tick();
-    target_watch_tick();
-    net_watch_tick();
+        hp_watch_tick();
+        hp_pin_tick();
+        target_watch_tick();
+        net_watch_tick();
 
         menu_pump();
         discovery_tick(monotonic_ms());
@@ -3993,9 +3978,11 @@ void handle_command(const std::string& line) {
     }
 
     if (line == "shutdown") {
-        DSH_INFO("shutdown requested via command channel");
+        DSH_INFO("command 'shutdown': the breadcrumb list is written, and NOTHING ELSE HAPPENS -- this "
+                 "DLL does not unload itself, because the game's ProcessEvent detour is running inside "
+                 "it and unhooking from a worker thread is how a crash gets introduced, not avoided. "
+                 "The hooks, the worker thread and this log all stay live until the game exits");
         dsh::platform::log_dump_breadcrumbs();
-        dsh::platform::log_shutdown();
         return;
     }
 
@@ -4008,87 +3995,6 @@ void run_selftest() {
     registry_selftest_for_log();
 }
 
-namespace {
-
-using GetTickCountFn = DWORD(WINAPI*)(void);
-
-GetTickCountFn g_originalGetTickCount = nullptr;
-std::atomic<std::uint64_t> g_getTickCountCalls{0};
-
-DWORD WINAPI GetTickCountDetour(void) {
-    g_getTickCountCalls.fetch_add(1, std::memory_order_relaxed);
-    dsh::platform::hook_note_call("selftest:GetTickCount");
-
-    return g_originalGetTickCount();
-}
-
-}
-void run_hook_selftest() {
-    DSH_INFO("hook selftest: starting (MinHook available = %s)",
-             dsh::platform::hooks_available() ? "yes" : "no");
-
-    if (!dsh::platform::hooks_available()) {
-        DSH_ERROR("hook selftest: hooking is NOT available in this build. Consequence: "
-                  "ProcessEvent interception is impossible, so no gameplay capture or "
-                  "replay. Fix: fetch MinHook and rebuild.");
-        return;
-    }
-
-    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
-    if (!kernel) {
-        DSH_ERROR("hook selftest: kernel32 not loaded?! skipping");
-        return;
-    }
-    void* target = reinterpret_cast<void*>(GetProcAddress(kernel, "GetTickCount"));
-    if (!target) {
-        DSH_ERROR("hook selftest: GetProcAddress(GetTickCount) failed -- skipping");
-        return;
-    }
-
-    const std::uint64_t before = g_getTickCountCalls.load();
-
-    void* original = nullptr;
-    const auto result = dsh::platform::install_hook("selftest:GetTickCount", target,
-                                                   reinterpret_cast<void*>(&GetTickCountDetour),
-                                                   &original);
-    if (!result.installed) {
-        DSH_ERROR("hook selftest: INSTALL FAILED (%s). Consequence: ProcessEvent cannot be "
-                  "hooked, so Phase 0.6 is blocked until this is fixed.",
-                  result.note.c_str());
-        return;
-    }
-    g_originalGetTickCount = reinterpret_cast<GetTickCountFn>(original);
-
-    volatile DWORD direct = 0;
-    for (int i = 0; i < 4; ++i) {
-        direct = GetTickCount();
-    }
-    Sleep(120);
-
-    const std::uint64_t after = g_getTickCountCalls.load();
-    const std::uint64_t viaOurCounter = dsh::platform::hook_call_count("selftest:GetTickCount");
-
-    DSH_INFO("hook selftest: direct hits=%llu, counter=%llu (direct calls made=4)",
-             static_cast<unsigned long long>(after - before),
-             static_cast<unsigned long long>(viaOurCounter));
-    DSH_INFO("hook selftest: original forwarded ok (returned %lu, non-zero = forwarding works)",
-             static_cast<unsigned long>(direct));
-
-    const bool fired = (after - before) >= 4;
-    const bool counterWorks = viaOurCounter >= 4;
-
-    MH_RemoveHook(target);
-    DSH_INFO("hook selftest: hook removed");
-
-    if (fired && counterWorks) {
-        DSH_INFO("hook selftest: PASS -- detours work in this process. Phase 0.6 is now a "
-                 "question of FINDING ProcessEvent, not of whether hooking works.");
-    } else {
-        DSH_ERROR("hook selftest: FAIL -- detour did not fire (fired=%s counter=%s). "
-                  "Consequence: ProcessEvent hooking is unreliable in this environment.",
-                  fired ? "yes" : "no", counterWorks ? "ok" : "not counting");
-    }
-}
 
 }
 

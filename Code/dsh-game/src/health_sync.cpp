@@ -14,50 +14,10 @@
 #include "dsh/reflect/enemies.h"
 #include "dsh/reflect/gamethread.h"
 #include "dsh/reflect/health_core.h"
+#include "dsh/reflect/spawn.h"
 #include "dsh/reflect/world.h"
 
 namespace dsh::game {
-namespace {
-
-constexpr std::uint32_t kDamageEventSlots = 64;
-constexpr std::uint32_t kDamageEventMask = kDamageEventSlots - 1;
-DamageEventHit             g_damageEvents[kDamageEventSlots];
-std::atomic<std::uint32_t> g_damageEventWrite{0};
-std::atomic<std::uint32_t> g_damageEventRead{0};
-std::atomic<std::uint64_t> g_damageEventRecorded{0};
-std::atomic<std::uint64_t> g_damageEventDropped{0};
-std::atomic<std::uint64_t> g_damageEventDrained{0};
-
-}
-void note_damage_event(std::uintptr_t actor, const float params[5], std::uint64_t ms) {
-    if (actor < 0x10000 || params == nullptr) return;
-    const float kinetic = params[2];
-    const float thermal = params[3];
-    if (!std::isfinite(kinetic) || !std::isfinite(thermal)) return;
-
-    if (kinetic <= 0.0f && thermal <= 0.0f) return;
-    const std::uint32_t w = g_damageEventWrite.load(std::memory_order_relaxed);
-    const std::uint32_t next = (w + 1) & kDamageEventMask;
-    if (next == g_damageEventRead.load(std::memory_order_acquire)) {
-        g_damageEventDropped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    DamageEventHit& slot = g_damageEvents[w];
-    slot.actor = actor;
-    slot.effectiveKinetic = kinetic;
-    slot.effectiveThermal = thermal;
-    slot.ms = ms;
-    g_damageEventWrite.store(next, std::memory_order_release);
-    g_damageEventRecorded.fetch_add(1, std::memory_order_relaxed);
-}
-
-DamageEventStats damage_event_stats() {
-    DamageEventStats s;
-    s.recorded = g_damageEventRecorded.load(std::memory_order_relaxed);
-    s.dropped = g_damageEventDropped.load(std::memory_order_relaxed);
-    s.drained = g_damageEventDrained.load(std::memory_order_relaxed);
-    return s;
-}
 
 namespace {
 constexpr std::size_t kActionEdgeCapacity = 64;
@@ -70,7 +30,6 @@ std::atomic<std::uint64_t> g_actionEdgeDrained{0};
 thread_local bool          g_actionReplayInFlight = false;
 std::atomic<std::uint64_t> g_actionEchoDropped{0};
 
-std::atomic<bool>          g_actionCaptureEnabled{true};
 struct ActionEdgeSlot {
     std::uint32_t action = 0;
     std::atomic<std::uint32_t> module{0};
@@ -81,7 +40,6 @@ ActionEdgeSlot g_actionEdgeRing[kActionEdgeCapacity];
 }
 void note_action_edge(std::uint32_t action, std::uint32_t module, bool pressed, std::uint64_t ms) {
 
-    if (!g_actionCaptureEnabled.load(std::memory_order_relaxed)) return;
     if (g_actionReplayInFlight) {
         g_actionEchoDropped.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -128,17 +86,10 @@ void set_action_replay_in_flight(bool inFlight) { g_actionReplayInFlight = inFli
 
 bool action_replay_in_flight() { return g_actionReplayInFlight; }
 
-void set_action_capture_enabled(bool enabled) {
-    g_actionCaptureEnabled.store(enabled, std::memory_order_relaxed);
-}
-
-bool action_capture_enabled() { return g_actionCaptureEnabled.load(std::memory_order_relaxed); }
-
 namespace {
 constexpr std::size_t kDeathCapacity = 16;
 std::atomic<std::uint32_t>  g_deathWrite{0};
 std::atomic<std::uint32_t>  g_deathRead{0};
-std::atomic<std::uint64_t>  g_deathDropped{0};
 std::atomic<std::uintptr_t> g_deathMulticast{0};
 std::atomic<std::uintptr_t> g_deathReceive{0};
 struct DeathSlot {
@@ -164,10 +115,7 @@ std::uintptr_t death_receive_function() {
 void note_death(std::uintptr_t actor, std::uint64_t ms, bool multicast) {
     const std::uint32_t write = g_deathWrite.load(std::memory_order_relaxed);
     const std::uint32_t read = g_deathRead.load(std::memory_order_acquire);
-    if (write - read >= kDeathCapacity) {
-        g_deathDropped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
+    if (write - read >= kDeathCapacity) return;
     DeathSlot& slot = g_deathRing[write % kDeathCapacity];
     slot.actor.store(actor, std::memory_order_relaxed);
     slot.ms.store(ms, std::memory_order_relaxed);
@@ -186,8 +134,6 @@ bool take_death(DeathNote& out) {
     g_deathRead.store(read + 1, std::memory_order_release);
     return true;
 }
-
-std::uint64_t deaths_dropped() { return g_deathDropped.load(std::memory_order_relaxed); }
 
 namespace {
 std::atomic<std::uintptr_t> g_checkpointDialogue{0};
@@ -292,6 +238,24 @@ struct HealthTarget {
 std::unordered_map<std::string, HealthTarget> g_targetByName;
 std::uint64_t g_setByNameBuiltMs = 0;
 
+std::unordered_set<std::uintptr_t> g_notFiniteStated;
+
+std::string not_finite_text(std::uint32_t count, const std::vector<std::string>& names,
+                            const char* what) {
+    if (count == 0) return {};
+    std::string text = std::to_string(count) +
+                       " character(s) had a health that is not a finite number, so the value was NOT " +
+                       what + " and the last value on record was left alone";
+    if (!names.empty()) {
+        text += " -- among them ";
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            if (i != 0) text += ", ";
+            text += "'" + names[i] + "'";
+        }
+    }
+    return text;
+}
+
 void rebuild_name_index() {
 
     DSH_TIME_WALK("health:name-index");
@@ -374,13 +338,19 @@ void queue_health_updates(std::vector<HealthUpdate> updates) {
 
 void forget_dead_world() {
     static std::uintptr_t s_world = 0;
-    const std::uintptr_t world = dsh::reflect::find_live_objects().world;
+    const std::uintptr_t world = dsh::reflect::player_world();
     if (world == s_world) return;
+    DSH_INFO("health mirror: the world key moved 0x%llX -> 0x%llX, so every cache of this mirror is dropped "
+             "and rebuilt from live objects. This line belongs in the log at most once per session; more "
+             "than that means the key itself is unstable, and the mirror would then rebuild faster than it "
+             "can be used",
+             static_cast<unsigned long long>(s_world), static_cast<unsigned long long>(world));
     s_world = world;
     g_lastSent.clear();
     g_nameBySet.clear();
     g_deadStated.clear();
     g_targetByName.clear();
+    g_notFiniteStated.clear();
 
     forget_health_targets();
 }
@@ -398,6 +368,9 @@ std::vector<HealthEntry> host_collect_health_changes(bool force, std::string& no
         return out;
     }
     std::uint32_t unreadable = 0;
+    std::uint32_t notFinite = 0;
+    std::uint32_t clamped = 0;
+    std::vector<std::string> notFiniteNames;
     std::unordered_set<std::uintptr_t> seen;
     for (const dsh::reflect::HpWatchSample& s : frame.samples) {
         if (s.target.set < 0x10000) continue;
@@ -409,15 +382,28 @@ std::vector<HealthEntry> host_collect_health_changes(bool force, std::string& no
             ++unreadable;
             continue;
         }
+        if (!std::isfinite(s.health)) {
+            ++notFinite;
+            if (g_notFiniteStated.insert(s.target.set).second && notFiniteNames.size() < 4) {
+                notFiniteNames.push_back(s.target.name);
+            }
+            continue;
+        }
+        g_notFiniteStated.erase(s.target.set);
+        float healthValue = s.health;
+        if (healthValue < 0.0f) {
+            ++clamped;
+            healthValue = 0.0f;
+        }
 
         const auto it = g_lastSent.find(s.target.set);
-        const bool dropped = it == g_lastSent.end() || s.health < it->second - kHealthEpsilon;
+        const bool dropped = it == g_lastSent.end() || healthValue < it->second - kHealthEpsilon;
         if (!force && !dropped) continue;
-        g_lastSent[s.target.set] = s.health;
+        g_lastSent[s.target.set] = healthValue;
         HealthEntry e;
         e.enemyName = s.target.name;
         e.sequence = 0;
-        e.value = s.health;
+        e.value = healthValue;
         out.push_back(std::move(e));
     }
 
@@ -435,6 +421,14 @@ std::vector<HealthEntry> host_collect_health_changes(bool force, std::string& no
     if (unreadable != 0) {
         note = std::to_string(unreadable) + " character(s) had no readable health this time and were NOT "
                "broadcast as zero";
+    }
+    const std::string nanText = not_finite_text(notFinite, notFiniteNames, "broadcast");
+    if (!nanText.empty()) note = note.empty() ? nanText : (note + "; " + nanText);
+    if (clamped != 0) {
+        const std::string clampText =
+            std::to_string(clamped) + " character(s) read a NEGATIVE health and were broadcast as 0 "
+            "(health cannot be negative; a negative read means the character is already dead)";
+        note = note.empty() ? clampText : (note + "; " + clampText);
     }
     return out;
 }
@@ -468,6 +462,7 @@ bool client_apply_health_broadcast(std::span<const std::uint8_t> payload, Health
         out.note = "the payload carried no entries";
         return true;
     }
+    keep_health_targets(GetTickCount64());
     if (g_targetByName.empty() || GetTickCount64() - g_setByNameBuiltMs > 10000) rebuild_name_index();
 
     std::unordered_map<std::uintptr_t, float> healthBySet;
@@ -482,6 +477,7 @@ bool client_apply_health_broadcast(std::span<const std::uint8_t> payload, Health
 
     bool rebuiltOnce = false;
     std::vector<HealthUpdate> updates;
+    std::vector<std::string> goneNames;
     for (const HealthEntry& e : entries) {
         auto it = g_targetByName.find(e.enemyName);
         if (it == g_targetByName.end()) {
@@ -505,6 +501,19 @@ bool client_apply_health_broadcast(std::span<const std::uint8_t> payload, Health
                 ++out.nameNotFound;
                 if (out.failures.size() < 4) {
                     out.failures.push_back("'" + e.enemyName + "' is not in my levels, so nothing was written");
+                }
+                continue;
+            }
+        }
+        {
+            std::string goneWhy;
+            if (!dsh::reflect::object_is_still_registered(it->second.set, goneWhy)) {
+                ++out.failed;
+                if (goneNames.size() < 8) goneNames.push_back(e.enemyName);
+                if (out.failures.size() < 4) {
+                    out.failures.push_back("'" + e.enemyName + "' is still in the name index but its attribute set "
+                                     "is GONE (" + goneWhy + "), so it was dropped from the index instead of "
+                                     "being written");
                 }
                 continue;
             }
@@ -538,11 +547,22 @@ bool client_apply_health_broadcast(std::span<const std::uint8_t> payload, Health
         g_lastSent[it->second.set] = e.value;
         updates.push_back(HealthUpdate{it->second.set, it->second.actor, current, e.value, e.enemyName});
     }
+    if (!goneNames.empty()) {
+        for (const std::string& name : goneNames) g_targetByName.erase(name);
+        const bool rebuilt = refresh_health_targets_after_miss(GetTickCount64());
+        std::string line = std::to_string(goneNames.size()) +
+                           " target(s) in the name index point at attribute sets that are GONE, so they "
+                           "were dropped from the index";
+        line += rebuilt ? " and the table was rebuilt from the live world"
+                        : " (the table is rebuilt at most once every 5 s)";
+        out.note = out.note.empty() ? line : (out.note + "; " + line);
+    }
     queue_health_updates(std::move(updates));
     return true;
 }
 
 }
+
 namespace dsh::game {
 
 void health_sync_reset() {
@@ -550,7 +570,10 @@ void health_sync_reset() {
     g_targetByName.clear();
     g_nameBySet.clear();
     g_deadStated.clear();
+    g_notFiniteStated.clear();
     g_setByNameBuiltMs = 0;
+
+    forget_health_targets();
 }
 
 std::vector<HealthEntry> client_collect_damage_reports(std::uint32_t firstSequence, std::string& note) {
@@ -568,6 +591,9 @@ std::vector<HealthEntry> client_collect_damage_reports(std::uint32_t firstSequen
     }
     std::uint32_t sequence = firstSequence;
     std::uint32_t unreadable = 0;
+    std::uint32_t notFinite = 0;
+    std::uint32_t clamped = 0;
+    std::vector<std::string> notFiniteNames;
     std::unordered_set<std::uintptr_t> seen;
     for (const dsh::reflect::HpWatchSample& s : frame.samples) {
         if (s.target.set < 0x10000 || s.target.isLocal) continue;
@@ -577,13 +603,26 @@ std::vector<HealthEntry> client_collect_damage_reports(std::uint32_t firstSequen
             ++unreadable;
             continue;
         }
+        if (!std::isfinite(s.health)) {
+            ++notFinite;
+            if (g_notFiniteStated.insert(s.target.set).second && notFiniteNames.size() < 4) {
+                notFiniteNames.push_back(s.target.name);
+            }
+            continue;
+        }
+        g_notFiniteStated.erase(s.target.set);
+        float healthValue = s.health;
+        if (healthValue < 0.0f) {
+            ++clamped;
+            healthValue = 0.0f;
+        }
         const auto it = g_lastSent.find(s.target.set);
-        if (it != g_lastSent.end() && s.health >= it->second - kHealthEpsilon) continue;
-        g_lastSent[s.target.set] = s.health;
+        if (it != g_lastSent.end() && healthValue >= it->second - kHealthEpsilon) continue;
+        g_lastSent[s.target.set] = healthValue;
         HealthEntry e;
         e.enemyName = s.target.name;
         e.sequence = sequence++;
-        e.value = s.health;
+        e.value = healthValue;
         out.push_back(std::move(e));
     }
 
@@ -600,6 +639,14 @@ std::vector<HealthEntry> client_collect_damage_reports(std::uint32_t firstSequen
     }
     if (unreadable != 0) {
         note = std::to_string(unreadable) + " character(s) had no readable health this time and were NOT reported";
+    }
+    const std::string nanText = not_finite_text(notFinite, notFiniteNames, "reported");
+    if (!nanText.empty()) note = note.empty() ? nanText : (note + "; " + nanText);
+    if (clamped != 0) {
+        const std::string clampText =
+            std::to_string(clamped) + " character(s) read a NEGATIVE health and were reported as 0 "
+            "(health cannot be negative; a negative read means the character is already dead)";
+        note = note.empty() ? clampText : (note + "; " + clampText);
     }
     return out;
 }
@@ -628,6 +675,7 @@ bool host_apply_health_report(std::span<const std::uint8_t> payload, HealthRepor
     }
     out.received = static_cast<std::uint32_t>(entries.size());
     if (entries.empty()) { out.note = "the payload carried no entries"; return true; }
+    keep_health_targets(GetTickCount64());
     if (g_targetByName.empty() || GetTickCount64() - g_setByNameBuiltMs > 10000) rebuild_name_index();
 
     std::unordered_map<std::uintptr_t, float> healthBySet;
@@ -641,6 +689,7 @@ bool host_apply_health_report(std::span<const std::uint8_t> payload, HealthRepor
     }
     bool rebuiltOnce = false;
     std::vector<HealthUpdate> updates;
+    std::vector<std::string> goneNames;
     for (const HealthEntry& e : entries) {
         auto it = g_targetByName.find(e.enemyName);
         if (it == g_targetByName.end()) {
@@ -663,6 +712,19 @@ bool host_apply_health_report(std::span<const std::uint8_t> payload, HealthRepor
             if (it == g_targetByName.end()) {
                 ++out.nameNotFound;
                 if (out.lines.size() < 4) out.lines.push_back("'" + e.enemyName + "' is not in my levels");
+                continue;
+            }
+        }
+        {
+            std::string goneWhy;
+            if (!dsh::reflect::object_is_still_registered(it->second.set, goneWhy)) {
+                ++out.refused;
+                if (goneNames.size() < 8) goneNames.push_back(e.enemyName);
+                if (out.lines.size() < 4) {
+                    out.lines.push_back("'" + e.enemyName + "' is still in the name index but its attribute set "
+                                     "is GONE (" + goneWhy + "), so it was dropped from the index instead of "
+                                     "being written");
+                }
                 continue;
             }
         }
@@ -700,6 +762,16 @@ bool host_apply_health_report(std::span<const std::uint8_t> payload, HealthRepor
             out.lines.push_back(one);
         }
     }
+    if (!goneNames.empty()) {
+        for (const std::string& name : goneNames) g_targetByName.erase(name);
+        const bool rebuilt = refresh_health_targets_after_miss(GetTickCount64());
+        std::string line = std::to_string(goneNames.size()) +
+                           " target(s) in the name index point at attribute sets that are GONE, so they "
+                           "were dropped from the index";
+        line += rebuilt ? " and the table was rebuilt from the live world"
+                        : " (the table is rebuilt at most once every 5 s)";
+        out.note = out.note.empty() ? line : (out.note + "; " + line);
+    }
     queue_health_updates(std::move(updates));
     return true;
 }
@@ -728,6 +800,7 @@ bool health_resolve_actor(const std::string& name, std::uintptr_t& actorOut, std
     }
     actorOut = it->second.actor;
     return true;
+
 }
 
 }

@@ -5,7 +5,7 @@
 这是给人偶之巢制作的联机合作pve mod。
 mod 本体是一个原生 DLL 加一个很小的加载器，以及一份在虚拟局域网时优先匹配的名单。
 
-> **状态**：v685，在 2 台和 3 台机器上实测通过（游戏 1.3.2）。本仓库就是那一版的源码。
+> **状态**：v726，在 2 台和 3 台机器上实测通过（游戏 1.3.2）。本仓库就是那一版的源码。
 >
 > **授权**：保留所有权利 —— **禁止商用**。详见文末「许可证」一节。
 
@@ -17,7 +17,7 @@ mod 本体是一个原生 DLL 加一个很小的加载器，以及一份在虚�
 
 ### 安装
 
-1. 从 [Releases](../../releases/latest) 下载 `DollsNest-coop-v685.zip`，解压到你的 Steam 库目录：
+1. 从 [Releases](../../releases/latest) 下载 `DollsNest-coop-v726.zip`，解压到你的 Steam 库目录：
 
    ```
    <Steam 库>\steamapps\common\Dolls Nest\
@@ -57,10 +57,10 @@ mod 本体是一个原生 DLL 加一个很小的加载器，以及一份在虚�
 需要 Visual Studio 2022/2026 的生成工具（MSVC 19.5x）和 CMake 3.2x 以上。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\build\build.ps1 -BootstrapName dollsnest-coop-v685
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build\build.ps1 -BootstrapName dollsnest-coop-v726
 ```
 
-产物是 `out\bin\dollsnest-coop-v685.dll`（附带 `.pdb`）。成功时打印 `[build] OK` 并以 0 退出；退出码
+产物是 `out\bin\dollsnest-coop-v726.dll`（附带 `.pdb`）。成功时打印 `[build] OK` 并以 0 退出；退出码
 非 0 说明脚本拒绝交出 DLL —— 产物缺失、名字和要求的不符，或者 DLL 比源码还旧。紧邻的 `[build]`
 警告会说明是哪一种。
 
@@ -70,7 +70,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\build\build.ps1 -Boots
 out\bin\dsh-selftest.exe
 ```
 
-必须打印 `checks: 734 failures: 0`。
+必须打印 `checks: 709 failures: 0`。
 
 ### 目录
 
@@ -81,7 +81,7 @@ out\bin\dsh-selftest.exe
 | `Code/dsh-reflect` | 读写游戏里的 actor —— 唯一知道游戏字段布局的地方 |
 | `Code/dsh-net` | UDP 传输、会话握手、报文外壳 |
 | `Code/dsh-sync` | 插值、回放钟、发送节奏 |
-| `Code/dsh-platform` | 日志、hook 包装、文件哈希 |
+| `Code/dsh-platform` | 日志、崩溃捕获、引擎调用的守卫、hook 包装、文件哈希 |
 | `Code/dsh-selftest` | 离线套件：不需要游戏的那部分 |
 | `Code/dsh-proxy` | 冒充 `version.dll` 的转发壳，让游戏自己加载 mod |
 | `tools/build`、`tools/deploy` | 构建、部署到游戏目录、出发布包 |
@@ -95,7 +95,7 @@ out\bin\dsh-selftest.exe
 ### 说明
 
 - `Code/third_party/minhook` 是随仓库携带的第三方库（BSD-2-Clause），也是唯一的第三方依赖。
-- `Code/third_party/layout` 不随仓库发布：偏移编在代码里，运行时自检。
+- `Code/third_party/sdk` 不随仓库发布：偏移编在代码里，运行时自检。
 - 两台机器必须是同一个构建：日志第一屏的 `file sha256=` 要一样。
 
 ---

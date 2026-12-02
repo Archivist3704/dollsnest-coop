@@ -1,6 +1,7 @@
 #include "dsh/game/ammo_spawn.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 
 namespace dsh::game {
@@ -121,6 +122,24 @@ AmmoSpawnStats ammo_spawn_stats() {
 
 void note_ammo_foreign() { g_ammoForeign.fetch_add(1, std::memory_order_relaxed); }
 
+std::string ammo_unnamed_pointer(const AmmoPointerPath& speed, const AmmoPointerPath& point,
+                                 const AmmoPointerPath& damage) {
+    std::string out;
+    const auto check = [&out](const AmmoPointerPath& one, const char* what) {
+        if (one.pointer < 0x10000 || !one.path.empty()) return;
+        char buffer[96];
+        std::snprintf(buffer, sizeof(buffer), "0x%llX",
+                      static_cast<unsigned long long>(one.pointer));
+        if (!out.empty()) out += "; ";
+        out += std::string(what) + " at " + buffer +
+               " is a real object on this machine but it cannot be named, so the far side would get null";
+    };
+    check(speed, "the speed transition curve");
+    check(point, "the point damage transition curve");
+    check(damage, "the damage type");
+    return out;
+}
+
 void note_ammo_refused() {
     g_ammoRefused.fetch_add(1, std::memory_order_relaxed);
 }
@@ -171,6 +190,9 @@ std::vector<std::uint8_t> encode_ammo_spawn(const dsh::reflect::AmmoSpawnRequest
     out.reserve(0x180);
     out.push_back(kAmmoWireFormat);
     put_u16(out, static_cast<std::uint16_t>(kAmmoParamsBytes));
+    const std::uint64_t fireStamp = request.fireStamp;
+    out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(&fireStamp),
+               reinterpret_cast<const std::uint8_t*>(&fireStamp) + sizeof(fireStamp));
     put_str(out, request.classPath);
     put_str(out, request.speedCurvePath);
     put_str(out, request.pointDamageCurvePath);
@@ -206,7 +228,13 @@ bool decode_ammo_spawn(std::span<const std::uint8_t> bytes, dsh::reflect::AmmoSp
         return false;
     }
 
-    std::size_t cursor = kHead;
+    if (kHead + sizeof(std::uint64_t) > bytes.size()) {
+        note = "the projectile payload ends before its fire stamp";
+        return false;
+    }
+    std::memcpy(&out.fireStamp, bytes.data() + kHead, sizeof(out.fireStamp));
+
+    std::size_t cursor = kHead + sizeof(std::uint64_t);
     const auto readStr = [&bytes, &cursor, &note](std::string& target, std::size_t bound, const char* what) {
         if (cursor + 2 > bytes.size()) {
             note = std::string("the projectile payload ends before the ") + what + " length";

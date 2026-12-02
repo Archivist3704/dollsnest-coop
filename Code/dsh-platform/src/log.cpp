@@ -249,4 +249,30 @@ void log_dump_breadcrumbs() {
     std::fflush(g_file);
 }
 
+std::size_t log_copy_breadcrumbs(char* out, std::size_t capacity) {
+    if (out == nullptr || capacity == 0) return 0;
+
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        const int n = std::snprintf(out, capacity,
+                                    "(the log's own lock was held when the process died, so the "
+                                    "breadcrumb ring could not be copied)\n");
+        return n > 0 ? static_cast<std::size_t>(n) : 0;
+    }
+    std::size_t used = 0;
+    const std::size_t start = (g_ringCount < kRingCapacity) ? 0 : g_ringHead;
+    for (std::size_t i = 0; i < g_ringCount && used + 1 < capacity; ++i) {
+        const RingEntry& e = g_ring[(start + i) % kRingCapacity];
+        const int n = std::snprintf(out + used, capacity - used, "  %s\n", e.text);
+        if (n < 0) break;
+        if (static_cast<std::size_t>(n) >= capacity - used) {
+            used = capacity - 1;
+            break;
+        }
+        used += static_cast<std::size_t>(n);
+    }
+    if (used < capacity) out[used] = '\0';
+    return used;
+}
+
 }

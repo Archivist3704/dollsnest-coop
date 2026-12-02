@@ -1,5 +1,7 @@
 add_library(dsh-platform STATIC
     src/log.cpp
+    src/crash.cpp
+    src/guard.cpp
     src/hook.cpp
     src/file_digest.cpp
 )

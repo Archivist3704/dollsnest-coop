@@ -16,5 +16,6 @@ dsh-commands.txt
 # 发布包：走 GitHub Releases，不进仓库
 dist/
 
-# 游戏 SDK 导出的布局头（README 里说明不发布）
-Code/third_party/layout/
+# 游戏 SDK 导出的布局头与反导出工具：本地放，不进仓库
+Code/third_party/sdk/
+Code/third_party/Dumper-7/

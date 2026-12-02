@@ -4,6 +4,7 @@
 #include "dsh/reflect/gamethread.h"
 #include "dsh/reflect/scanner.h"
 #include "dsh/reflect/offsets.h"
+#include "reflect_util.h"
 #include "dsh/reflect/spawn.h"
 #include "dsh/reflect/world.h"
 
@@ -20,9 +21,8 @@ namespace dsh::reflect {
 namespace {
 
 using namespace dsh::reflect::offsets;
+using namespace dsh::reflect::detail;
 
-constexpr std::uint32_t kWorldLevels   = 0x0138;
-constexpr std::uint32_t kLevelActors   = 0x0098;
 constexpr std::uint32_t kMissionType   = 0x0268;
 constexpr std::uint32_t kMissionId     = 0x026C;
 constexpr std::uint32_t kEmsSlotName   = 0x0060;
@@ -39,60 +39,6 @@ constexpr std::uint32_t kMaxObjectElements = 5000000;
 constexpr std::uint32_t kMaxFStringChars   = 512;
 constexpr int           kMaxSuperChain     = 32;
 
-std::uint64_t read_u64(std::uintptr_t addr) {
-    std::uint64_t v = 0;
-    if (!try_read_u64(addr, v)) return 0;
-    return v;
-}
-
-std::string name_of_object(std::uintptr_t obj) {
-    const std::uint64_t nameField = read_u64(obj + kUObjectNameOffset);
-    if (nameField == 0) return {};
-    std::string out;
-    std::string note;
-    if (!resolve_fname(static_cast<std::uint32_t>(nameField & 0xFFFFFFFFu), out, note)) return {};
-    return out;
-}
-
-struct ArrayHeader {
-    std::uintptr_t data = 0;
-    std::uint32_t  num = 0;
-    std::uint32_t  max = 0;
-};
-
-bool read_tarray(std::uintptr_t addr, std::uint32_t limit, ArrayHeader& out, std::string& note) {
-    const std::uint64_t data = read_u64(addr);
-    std::uint32_t num = 0;
-    std::uint32_t max = 0;
-    if (!try_read_u32(addr + 8, num) || !try_read_u32(addr + 12, max)) {
-        note = "the array header is not readable";
-        return false;
-    }
-    if (num == 0) {
-        out = ArrayHeader{};
-        return true;
-    }
-    if (num > limit) {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf),
-                      "the array's element count %u is above the sane bound %u, so its elements were "
-                      "NOT read (the layout is not what this file thinks it is)", num, limit);
-        note = buf;
-        return false;
-    }
-    if (max < num || data < 0x10000) {
-        char buf[160];
-        std::snprintf(buf, sizeof(buf),
-                      "the array header is inconsistent (data=0x%llX num=%u max=%u), so its elements "
-                      "were NOT read", static_cast<unsigned long long>(data), num, max);
-        note = buf;
-        return false;
-    }
-    out.data = static_cast<std::uintptr_t>(data);
-    out.num = num;
-    out.max = max;
-    return true;
-}
 
 bool read_fstring(std::uintptr_t addr, std::string& out, std::string& note) {
     const std::uint64_t data = read_u64(addr);
@@ -335,7 +281,7 @@ MissionTable read_mission_table() {
         t.worldFound = true;
         ArrayHeader levels;
         std::string levelNote;
-        if (!read_tarray(live.world + kWorldLevels, kMaxLevels, levels, levelNote)) {
+        if (!read_tarray(live.world + world_offsets::kLevels, kMaxLevels, levels, levelNote)) {
             t.worldNote = "UWorld::Levels could not be read: " + levelNote;
         } else {
             std::unordered_map<std::uintptr_t, bool> volumeClassCache;
@@ -349,7 +295,7 @@ MissionTable read_mission_table() {
 
                 ArrayHeader actors;
                 std::string actorNote;
-                if (!read_tarray(static_cast<std::uintptr_t>(levelPtr) + kLevelActors,
+                if (!read_tarray(static_cast<std::uintptr_t>(levelPtr) + level_offsets::kActors,
                                  kMaxActorsPerLevel, actors, actorNote)) {
                     continue;
                 }
@@ -1627,8 +1573,9 @@ BossWakeResult mission_wake_boss(const std::string& namePart) {
     }
     const EnemyRecord& e = *matches.front();
     r.character = e.actorName;
-    if (e.actorName.find("NPC") != std::string::npos) {
-        r.note = "'" + e.actorName + "' is an NPC, and NPCs are not touched";
+    if (!npc_exclusion_reason(e.actorClass, e.controllerClass).empty() ||
+        e.actorName.find("NPC") != std::string::npos) {
+        r.note = "'" + e.actorName + "' is NPC-classified, and NPCs are not touched";
         return r;
     }
     if (e.controller < 0x10000) {
@@ -2078,7 +2025,7 @@ std::vector<std::string> loaded_boss_levels(std::string& note) {
     }
     ArrayHeader levels;
     std::string why;
-    if (!read_tarray(live.world + kWorldLevels, kMaxLevels, levels, why)) {
+    if (!read_tarray(live.world + world_offsets::kLevels, kMaxLevels, levels, why)) {
         note = "UWorld::Levels could not be read: " + why;
         return out;
     }
@@ -2498,8 +2445,8 @@ BossReviveResult mission_revive_boss(const std::string& namePart) {
                  " characters, so none was chosen -- use a longer part of the name";
         return r;
     }
-    if (match->target.name.find("NPC") != std::string::npos) {
-        r.note = "'" + match->target.name + "' is an NPC, and NPCs are not touched";
+    if (match->target.npcClassified || match->target.name.find("NPC") != std::string::npos) {
+        r.note = "'" + match->target.name + "' is NPC-classified, and NPCs are not touched";
         return r;
     }
 
@@ -2874,8 +2821,8 @@ std::vector<std::string> mission_collide(const std::string& namePart) {
         out.push_back("collide: NOTHING READ -- no single match for '" + namePart + "'");
         return out;
     }
-    if (match->target.name.find("NPC") != std::string::npos) {
-        out.push_back("collide: '" + match->target.name + "' is an NPC, and NPCs are not touched");
+    if (match->target.npcClassified || match->target.name.find("NPC") != std::string::npos) {
+        out.push_back("collide: '" + match->target.name + "' is NPC-classified, and NPCs are not touched");
         return out;
     }
     const std::uintptr_t actor = match->target.actor;

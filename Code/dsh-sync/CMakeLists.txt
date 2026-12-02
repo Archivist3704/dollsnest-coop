@@ -2,7 +2,7 @@ add_library(dsh-sync STATIC
     src/cadence.cpp
     src/entity_registry.cpp
     src/interpolator.cpp
-    src/playback_clock.cpp
+    src/playout_clock.cpp
 )
 add_library(dsh::sync ALIAS dsh-sync)
 

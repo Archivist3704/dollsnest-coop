@@ -14,6 +14,7 @@ inline constexpr std::uint32_t kNetworkManager    = 0x0058;
 inline constexpr std::uint32_t kAuthorityGameMode = 0x0118;
 inline constexpr std::uint32_t kGameState         = 0x0120;
 inline constexpr std::uint32_t kLevels            = 0x0138;
+inline constexpr std::uint32_t kOwningGameInstance = 0x0180;
 
 inline constexpr std::uint32_t kComponentsNeedEndOfFrameUpdate            = 0x0250;
 inline constexpr std::uint32_t kComponentsNeedEndOfFrameUpdateOnGameThread = 0x0260;
@@ -42,6 +43,18 @@ struct LiveObjects {
 [[nodiscard]] LiveObjects find_live_objects();
 
 [[nodiscard]] LiveObjects rescan_live_objects();
+
+struct SpawnWorld {
+    std::uintptr_t world = 0;
+    std::uintptr_t pawnWorld = 0;
+    std::uintptr_t cachedWorld = 0;
+    std::uint32_t  pawnLevelCount = 0;
+    std::uint32_t  cachedLevelCount = 0;
+    bool           valid = false;
+    std::string    note;
+};
+
+[[nodiscard]] SpawnWorld resolve_spawn_world();
 
 struct WorldSample {
     std::uintptr_t address = 0;
@@ -152,6 +165,8 @@ struct DriverClassSwap {
 [[nodiscard]] DriverClassSwap restore_net_driver_class();
 
 [[nodiscard]] std::uintptr_t live_world_address();
+
+[[nodiscard]] std::uintptr_t player_world();
 
 [[nodiscard]] bool resolve_fname(std::uint32_t index, std::string& out, std::string& note);
 

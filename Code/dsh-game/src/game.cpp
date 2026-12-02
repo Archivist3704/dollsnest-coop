@@ -51,7 +51,7 @@ std::string probe_summary() {
     std::string out;
     out += "game layer capability report\n";
 
-#if DSH_HAVE_LAYOUT
+#if DSH_HAVE_SDK
     out += " layout headers : included at compile time\n";
 #else
     out += " layout headers : not included -- by design. Offsets live in\n"

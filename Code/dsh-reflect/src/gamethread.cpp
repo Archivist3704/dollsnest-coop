@@ -37,6 +37,8 @@ std::atomic<std::uint32_t> g_threadCalls[kThreadTrackSlots];
 std::atomic<std::uint32_t> g_drainOwner{0};
 std::atomic<std::uint32_t> g_refusedDrains{0};
 std::atomic<std::uint32_t> g_undecidedDrains{0};
+std::atomic<std::uint64_t> g_ownerLastCallMs{0};
+std::atomic<std::uint32_t> g_ownerCalls{0};
 
 std::atomic<std::uint64_t> g_dispatchPushed{0};
 std::atomic<std::uint64_t> g_dispatchRan{0};
@@ -77,53 +79,61 @@ void game_thread_push(std::function<void()> work) {
 }
 
 void game_thread_note_process_event() {
-    const std::uint32_t self = current_thread_id();
-    if (self == 0) return;
-    std::size_t slot = kThreadTrackSlots;
-    for (std::size_t i = 0; i < kThreadTrackSlots; ++i) {
-        if (g_threadTrack[i].load(std::memory_order_relaxed) == self) {
-            slot = i;
-            break;
-        }
+    static thread_local std::uint32_t s_self = 0;
+    static thread_local std::size_t   s_slot = kThreadTrackSlots;
+    if (s_self == 0) {
+        s_self = current_thread_id();
+        if (s_self == 0) return;
     }
-    if (slot == kThreadTrackSlots) {
+    if (s_slot == kThreadTrackSlots) {
+        bool placed = false;
         for (std::size_t i = 0; i < kThreadTrackSlots; ++i) {
-            std::uint32_t expected = 0;
-            if (g_threadTrack[i].compare_exchange_strong(expected, self, std::memory_order_relaxed)) {
-                g_threadCalls[i].store(1, std::memory_order_relaxed);
-                slot = i;
+            if (g_threadTrack[i].load(std::memory_order_relaxed) == s_self) {
+                s_slot = i;
+                placed = true;
                 break;
             }
         }
-        if (slot == kThreadTrackSlots) return;
-    } else {
-        g_threadCalls[slot].fetch_add(1, std::memory_order_relaxed);
+        if (!placed) {
+            for (std::size_t i = 0; i < kThreadTrackSlots; ++i) {
+                std::uint32_t expected = 0;
+                if (g_threadTrack[i].compare_exchange_strong(expected, s_self, std::memory_order_relaxed)) {
+                    g_threadCalls[i].store(0, std::memory_order_relaxed);
+                    s_slot = i;
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) return;
+        }
     }
-    const std::uint32_t mine = g_threadCalls[slot].load(std::memory_order_relaxed);
+    const std::uint32_t mine = g_threadCalls[s_slot].fetch_add(1, std::memory_order_relaxed) + 1;
     const std::uint32_t owner = g_drainOwner.load(std::memory_order_relaxed);
     if (owner == 0) {
         if (mine < kDrainOwnerMinCalls) return;
         std::uint32_t expected = 0;
-        if (!g_drainOwner.compare_exchange_strong(expected, self, std::memory_order_relaxed)) return;
+        if (!g_drainOwner.compare_exchange_strong(expected, s_self, std::memory_order_relaxed)) return;
+        g_ownerCalls.store(mine, std::memory_order_relaxed);
+        g_ownerLastCallMs.store(GetTickCount64(), std::memory_order_relaxed);
         DSH_INFO("game-thread: the drain owner is thread %u -- it is the first to pass %u ProcessEvent calls, and "
                  "from now on ONLY that thread may run this queue (the engine calls ProcessEvent from worker "
                  "threads too, and draining there is what put an engine write on a task thread in 643-1)",
-                 static_cast<unsigned>(self), static_cast<unsigned>(kDrainOwnerMinCalls));
+                 static_cast<unsigned>(s_self), static_cast<unsigned>(kDrainOwnerMinCalls));
         return;
     }
-    if (self == owner) return;
-    std::uint32_t ownerCalls = 0;
-    for (std::size_t i = 0; i < kThreadTrackSlots; ++i) {
-        if (g_threadTrack[i].load(std::memory_order_relaxed) == owner) {
-            ownerCalls = g_threadCalls[i].load(std::memory_order_relaxed);
-            break;
-        }
+    if (s_self == owner) {
+        g_ownerCalls.store(mine, std::memory_order_relaxed);
+        g_ownerLastCallMs.store(GetTickCount64(), std::memory_order_relaxed);
+        return;
     }
+    const std::uint32_t ownerCalls = g_ownerCalls.load(std::memory_order_relaxed);
     if (mine <= ownerCalls) return;
-    g_drainOwner.store(self, std::memory_order_relaxed);
+    g_drainOwner.store(s_self, std::memory_order_relaxed);
+    g_ownerCalls.store(mine, std::memory_order_relaxed);
+    g_ownerLastCallMs.store(GetTickCount64(), std::memory_order_relaxed);
     DSH_WARN("game-thread: the drain owner MOVED to thread %u (%u calls) from thread %u (%u calls) -- that should "
              "not happen outside a load; if it does, this queue can be run by the wrong thread again",
-             static_cast<unsigned>(self), static_cast<unsigned>(mine), static_cast<unsigned>(owner),
+             static_cast<unsigned>(s_self), static_cast<unsigned>(mine), static_cast<unsigned>(owner),
              static_cast<unsigned>(ownerCalls));
 }
 
@@ -131,8 +141,14 @@ std::uint32_t game_thread_owner_id() { return g_drainOwner.load(std::memory_orde
 
 std::uint32_t game_thread_refused_drains() { return g_refusedDrains.load(std::memory_order_relaxed); }
 
+std::uint64_t game_thread_owner_silence_ms() {
+    const std::uint64_t last = g_ownerLastCallMs.load(std::memory_order_relaxed);
+    if (last == 0) return 0;
+    const std::uint64_t now = GetTickCount64();
+    return now >= last ? now - last : 0;
+}
+
 std::uint32_t game_thread_drain() {
-    game_thread_note_process_event();
     const std::uint32_t self = current_thread_id();
     const std::uint32_t owner = g_drainOwner.load(std::memory_order_relaxed);
     if (owner == 0) {
@@ -267,6 +283,7 @@ std::string game_thread_report() {
            " owner=" + std::to_string(g_drainOwner.load(std::memory_order_relaxed)) +
            " refusedDrains=" + std::to_string(g_refusedDrains.load(std::memory_order_relaxed)) +
            " undecidedDrains=" + std::to_string(g_undecidedDrains.load(std::memory_order_relaxed)) +
+           " ownerSilentMs=" + std::to_string(game_thread_owner_silence_ms()) +
            " processEventCalls(thread:count)=" + (calls.empty() ? "none" : calls) +
            " hook=" + (g_hookOk.load(std::memory_order_relaxed) ? "installed" : "absent");
 }
@@ -353,7 +370,12 @@ bool run_on_game_thread(std::function<void()> work, int timeoutMs) {
             if (state->compare_exchange_strong(expected, 3, std::memory_order_acq_rel)) {
                 g_dispatchCancelled.fetch_add(1, std::memory_order_relaxed);
                 DSH_WARN("game-thread: timed out waiting %d ms and the item was CANCELLED before it "
-                         "ran -- it will never run, so the caller may return safely", timeoutMs);
+                         "ran -- it will never run, so the caller may return safely. The drain owner is "
+                         "thread %u and it has not called ProcessEvent for %llu ms; that silence is the "
+                         "whole reason this queue stops moving, and a loading screen, the world being torn "
+                         "down and the game closing all look like it from here",
+                         timeoutMs, static_cast<unsigned>(g_drainOwner.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(game_thread_owner_silence_ms()));
                 return false;
             }
             DSH_WARN("game-thread: timed out waiting %d ms but the item is ALREADY RUNNING -- waiting "

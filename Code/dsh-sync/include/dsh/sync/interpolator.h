@@ -26,7 +26,6 @@ struct PoseOutput {
     enum class Mode : std::uint8_t {
         noData,
         interpolated,
-        extrapolated,
         frozen,
     } mode = Mode::noData;
 
@@ -36,10 +35,6 @@ struct PoseOutput {
 };
 
 struct InterpolatorConfig {
-
-    float interpDelayMs = 100.0f;
-
-    float maxExtrapolationMs = 250.0f;
 
     float staleAfterMs = 1000.0f;
 
@@ -58,13 +53,14 @@ public:
 
     void clear();
 
+    void reset_window();
+
     struct Stats {
         std::uint64_t pushed = 0;
         std::uint64_t discardedTooOld = 0;
         std::uint64_t discardedOverflow = 0;
         std::uint64_t replacedDuplicate = 0;
         std::uint64_t interpolatedFrames = 0;
-        std::uint64_t extrapolatedFrames = 0;
         std::uint64_t frozenFrames = 0;
         std::uint64_t noDataFrames = 0;
         std::uint64_t staleFrames = 0;

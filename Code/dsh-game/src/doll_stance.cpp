@@ -32,7 +32,7 @@ StanceApplyResult doll_stance_apply(std::uintptr_t actor, std::uintptr_t charact
     std::uint8_t current = 0;
     if (!dsh::reflect::read_process_bytes(actor + kCharacterCurrentStanceOffset, &current,
                                           sizeof(current))) {
-        result.note = "CurrentStance at could not be read, so there is no old value for the "
+        result.note = "CurrentStance could not be read, so there is no old value for the "
                       "RepNotify and nothing is written";
         return result;
     }

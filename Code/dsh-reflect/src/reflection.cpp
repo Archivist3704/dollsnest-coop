@@ -192,7 +192,7 @@ bool read_fname_entry(std::uintptr_t entry, std::string& out, int& headerSize) {
 
 }
 
-[[nodiscard]] NameTableSearch find_name_table_via_headers();
+[[nodiscard]] NameTableSearch find_name_table_via_sdk();
 
 std::string ObjectArraySearch::summary() const {
     char buf[512];
@@ -494,7 +494,7 @@ std::string NameTableSearch::summary() const {
     return buf;
 }
 
-NameTableSearch find_name_table_via_headers() {
+NameTableSearch find_name_table_via_sdk() {
     using namespace offsets;
     NameTableSearch search;
 
@@ -627,7 +627,7 @@ bool initialise_reflection(bool forceRescan) {
              static_cast<unsigned long long>(exe.size));
 
     DSH_INFO("reflection: step 2/6 -- name table (recorded offsets first)");
-    auto names = find_name_table_via_headers();
+    auto names = find_name_table_via_sdk();
 
     if (!names.found) {
         DSH_INFO("reflection: no name TABLE on this build (GNames is null by design); "

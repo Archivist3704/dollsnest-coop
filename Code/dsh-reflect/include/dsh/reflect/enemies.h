@@ -7,7 +7,6 @@
 
 namespace dsh::reflect {
 
-[[nodiscard]] bool is_npc_character(const std::string& actorClass, const std::string& controllerClass);
 [[nodiscard]] std::string npc_exclusion_reason(const std::string& actorClass,
                                                const std::string& controllerClass);
 

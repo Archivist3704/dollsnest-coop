@@ -430,7 +430,7 @@ std::vector<std::string> class_field_lines(std::uintptr_t classAddress, ModuleCo
         std::uintptr_t field = 0;
         if (!read(uclass + kChildren, &field, sizeof(field))) {
             stopped = true;
-            stopReason = "the field chain at could not be read";
+            stopReason = "the field chain could not be read";
             break;
         }
         if (bytesRead) *bytesRead += sizeof(field);
@@ -467,7 +467,7 @@ std::vector<std::string> class_field_lines(std::uintptr_t classAddress, ModuleCo
         std::uintptr_t super = 0;
         if (!stopped && !read(uclass + kSuper, &super, sizeof(super))) {
             stopped = true;
-            stopReason = "UStruct::SuperStruct at could not be read";
+            stopReason = "UStruct::SuperStruct could not be read";
             break;
         }
         if (bytesRead) *bytesRead += sizeof(super);

@@ -5,7 +5,7 @@
 namespace dsh::reflect {
 
 void report_capability() {
-#if DSH_HAVE_LAYOUT
+#if DSH_HAVE_SDK
     DSH_INFO("dsh-reflect: layout headers included at compile time");
 #else
 

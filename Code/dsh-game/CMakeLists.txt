@@ -19,7 +19,6 @@ add_library(dsh-game STATIC
     src/movement_state.cpp
     src/movement_state_wire.cpp
     src/net_runtime.cpp
-    src/observed_watch.cpp
     src/puppet_dolls.cpp
     src/puppet_session.cpp
 )
